@@ -40,6 +40,10 @@ pub const PROJECT_INIT_CAPABILITY: &str = "project_init_v1";
 /// Every compaction that starts also reports how it ended
 /// (`ApiEvent::CompactionEnded`), so a client can show it as pending until then.
 pub const COMPACTION_OUTCOME_CAPABILITY: &str = "compaction_outcome_v1";
+/// `context usage` tells what fills the context, also while the AI is working.
+/// `autocompact` reads and sets the size at which chats on a model are compacted
+/// by themselves. `ApiRequest::Compact` takes `instructions`.
+pub const CONTEXT_USAGE_CAPABILITY: &str = "context_usage_v1";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

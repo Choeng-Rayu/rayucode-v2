@@ -505,6 +505,9 @@ reactive_threshold_tokens = 400000
 proactive_floor = 0.40
 proactive_floor_tokens = 150000
 # Set proactive_floor_tokens = 0 to use only the percentage floor.
+# Another size for one model. /autocompact in a chat writes these for you.
+# [compaction.models]
+# "claude-opus-5.5" = 600000
 
 [acp]
 # Agent Client Protocol adapter compatibility profile: standard, extended, or full.

@@ -10,9 +10,16 @@ pub(super) const CONVERSATION_CHANGED: &str =
     "the conversation changed while it was being summarized";
 
 /// How many of the first messages of a chat the AI only knows from the summary.
-/// Older versions saved just the size of the last batch in `covers_up_to_turn`.
+/// `covers_up_to_turn` is no help here. Older versions saved just the size of the
+/// last batch in it, and a transferred chat has the number of its parent.
 pub fn summarized_messages(state: &crate::session::StoredCompactionState) -> usize {
-    state.covers_up_to_turn.max(state.compacted_count)
+    state.compacted_count
+}
+
+/// Before this message, the AI has only the summary, or shortened results. Tools
+/// must not count on it knowing what they have shown there.
+pub fn incomplete_before(state: &crate::session::StoredCompactionState) -> usize {
+    summarized_messages(state).max(state.shortened_before.unwrap_or(0))
 }
 
 /// Estimated size of the summary that the AI gets in place of those messages.
@@ -24,21 +31,29 @@ pub fn summary_tokens(state: &crate::session::StoredCompactionState) -> usize {
 }
 
 impl CompactionManager {
-    /// Summarize the oldest active messages in the background. Returns `false`
-    /// when the runtime takes no new work, e.g. because it is restarting.
+    /// Summarize the first `cutoff` active messages in the background. Returns
+    /// `false` when the runtime takes no new work, e.g. because it is restarting.
     pub(super) fn start_summary(
         &mut self,
-        messages: &[Message],
+        active: &[Message],
+        cutoff: usize,
         provider: Arc<dyn Provider>,
         trigger: &'static str,
+        focus: Option<String>,
     ) -> bool {
+        let focus = self.with_standing_focus(focus);
         // Snapshot messages to summarize (must clone for the async task)
-        let messages = messages.to_vec();
+        let messages = active[..cutoff].to_vec();
         let count = messages.len();
         let existing_summary = self.active_summary.clone();
         self.pending_task = crate::runtime_activity::spawn(async move {
             let start = Instant::now();
-            let summary = generate_compaction_artifact(provider, messages, existing_summary);
+            let summary = generate_compaction_artifact(
+                provider,
+                messages,
+                existing_summary,
+                focus.as_deref(),
+            );
             let result = match tokio::time::timeout(SUMMARY_TIMEOUT, summary).await {
                 Ok(result) => result,
                 Err(_) => Err(anyhow::anyhow!(
@@ -57,6 +72,7 @@ impl CompactionManager {
         });
         let started = self.pending_task.is_some();
         self.pending_cutoff = if started { count } else { 0 };
+        self.pending_shortened_before = self.compacted_count + Self::shortened_before_in(active);
         self.pending_trigger = started.then(|| trigger.to_string());
         started
     }

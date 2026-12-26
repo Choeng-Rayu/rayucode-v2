@@ -31,6 +31,15 @@ session's runtime host, including SSH and managed remote runtimes.
 - `context`: assembled static/dynamic system prompt, effective/current tools,
   active conversation messages and context-window metadata. Does not consume
   pending memory, prewarm a provider, or run inference.
+- `context usage`: only the sizes, as `context_usage` with `model`, `window`,
+  `used`, `measured`, `auto_compact`, `parts`, `compactable` and `tip`. Small, and
+  also answered while a turn is running (`context_usage_v1`).
+- `context summary`: what the AI gets instead of the messages that were compacted,
+  as `summary` (`null` if nothing was compacted, or if only the provider can read
+  its summary) and `summarized_messages`.
+- `autocompact`, `autocompact <size>`, `autocompact auto`: when chats on the
+  current model are compacted by themselves. Saved for this model. Answers with
+  the same `context_usage`. See `CONTEXT_COMPACTION.md`.
 - `info`, `cache stats`: real provider/session identity and token/cache counters.
   Cache expiry/content inspection is unavailable and marked explicitly.
 - `cache extend`, `cache 1h`, `cache 5m`: persist Anthropic cache TTL for future

@@ -9,7 +9,10 @@ impl App {
                 "/help\nShow general command list and keyboard shortcuts.\n\n/help <command>\nShow detailed help for one command."
             }
             "compact" => {
-                "/compact\nForce context compaction now.\nStarts background summarization and applies it automatically when ready.\n\n/compact mode\nShow current compaction mode for this session.\n\n/compact mode <reactive|proactive|semantic>\nChange compaction mode for this session."
+                "/compact\nSummarize the older messages now, so the chat has room again. The last 10 messages stay, only long tool results in them are shortened. You still see everything. The summary is written in the background, so you can go on, and the AI works from it afterwards.\n\n/compact <what to keep>\nSay what the summary has to keep, for example: /compact keep the API schema and the test results\n\n/context summary\nRead the summary that the AI works from.\n\nTo keep something every time, write it under a heading \"# Compact instructions\" in RAYU.md or AGENTS.md.\n\nWhat stays in any case: Rayu's instructions, tools and skills, your instruction files, open todos, the list of changed files, and the active skill.\n\nRayu also compacts by itself. See /help autocompact.\n\n/compact mode <reactive|proactive|semantic>\nWhen Rayu compacts this chat by itself. reactive: at the size of /autocompact (default). proactive: earlier, if the chat grows fast. semantic: when the topic changes."
+            }
+            "autocompact" => {
+                "/autocompact\nShow when chats on this model are compacted by themselves.\n\nEvery model has its own limit. The automatic one is 80% of its window, and 400k tokens at most. Some models cost more in long chats. Their automatic limit is just below that point, for example 245k for GPT.\n\n/autocompact <size>\nChoose another limit for the model you use now: 300k, 1M, 250000 or 50%. It is saved, and counts in all your chats on this model.\n\n/autocompact auto\nBack to the automatic limit.\n\nWhen you switch to another model, the chat stays the same and the limit of the new model counts. If the chat is too big for the new model, the one you came from writes a summary first."
             }
             "cache" if other_providers => {
                 "/cache  or  /cache stats\nShow KV cache stats for this session: cache read/write totals, hit ratios, active-route retention, current baseline, and recent miss attributions. Does not change cache preferences.\n\n/cache extend  or  /cache 1h\nPermanently select 1-hour Anthropic caching for subsequent requests and future sessions. Cache writes cost 2x base input tokens.\n\n/cache 5m\nSave 5-minute Anthropic caching. Existing cache entries are not extended retroactively. OpenAI retention is provider/model-managed, not changed by this preference."
@@ -204,7 +207,7 @@ impl App {
             }
             "info" => "/info\nShow session metadata and token usage.",
             "context" => {
-                "/context\nShow the full session context snapshot: prompt/context composition, compaction state, model/provider/runtime details, queued work, todos, and side-panel state."
+                "/context\nShow what fills the context of this chat: messages, files the AI has read, tools, skills, instructions. The size is what the provider counted for the last request. A ~ in front means that it is an estimate, because no request has been counted yet. ◆ marks where Rayu compacts by itself.\n\n/context all\nThe same with every file, tool and skill on its own line.\n\n/context summary\nRead what the AI still knows of the messages that were compacted.\n\n/context debug\nThe state of this window and its session, for support: model, queue, todos and side panel."
             }
             "usage" if other_providers => {
                 "/usage [provider]\nFetch and display usage limits for connected providers. Pass a provider (claude, openai, copilot, cursor, gemini, ...) to show a card for just that provider. This command only reports real connected-provider usage windows and reset times."

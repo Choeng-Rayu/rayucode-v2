@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 24;
+export const API_VERSION_MINOR = 25;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -24,6 +24,12 @@ export const SUBAGENT_DEFAULT_CAPABILITY = "subagent_default_v1";
 export const PROJECT_INIT_CAPABILITY = "project_init_v1";
 /** Every compaction that starts also reports how it ended (`compaction_ended`). */
 export const COMPACTION_OUTCOME_CAPABILITY = "compaction_outcome_v1";
+/**
+ * `context` with the argument `usage` answers with a {@link ContextUsage}, also
+ * while the AI is working. `autocompact` reads and sets the size at which chats
+ * on a model are compacted by themselves. `compact` takes `instructions`.
+ */
+export const CONTEXT_USAGE_CAPABILITY = "context_usage_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -164,6 +170,7 @@ export const KNOWN_RUNTIME_COMMANDS = [
   "schedules",
   "ambient",
   "init",
+  "autocompact",
 ] as const;
 
 export type RuntimeCommand =
@@ -204,7 +211,57 @@ export type RuntimeCommand =
   | "session_search"
   | "schedules"
   | "ambient"
-  | "init";
+  | "init"
+  | "autocompact";
+
+/** The parts of a context, in the order in which they are shown. */
+export type ContextPartId =
+  | "summary"
+  | "messages"
+  | "files"
+  | "memories"
+  | "built_in_tools"
+  | "mcp_tools"
+  | "skills"
+  | "system_prompt"
+  | "instruction_files";
+
+export interface ContextPart {
+  id: ContextPartId;
+  label: string;
+  tokens: number;
+  /** What this part consists of, biggest first. */
+  items?: Array<{ name: string; tokens: number }>;
+}
+
+/** When a chat on this model is compacted by itself. */
+export interface AutoCompact {
+  at: number;
+  /** What `auto` means for this model. */
+  automatic: number;
+  /** The user has chosen `at`. */
+  chosen?: boolean;
+  /** From this size on, the provider charges a higher price. */
+  price_step?: number;
+  /** Other sizes worth offering. */
+  sizes?: number[];
+}
+
+/**
+ * What fills the context of a chat (v1.25). It is in `data.context_usage` of
+ * the runtime commands `context` and `autocompact`.
+ */
+export interface ContextUsage {
+  model: string;
+  /** Tokens that the model can take. */
+  window: number;
+  used: number;
+  /** The provider has counted `used`. Otherwise it is an estimate. */
+  measured: boolean;
+  auto_compact?: AutoCompact;
+  parts: ContextPart[];
+  tip?: string;
+}
 
 export interface RuntimeCommandOutput {
   session_id: string;
@@ -673,7 +730,7 @@ export type ApiRequest =
   | { req: "set_model"; session_id: string; model: string }
   | { req: "set_context_cap"; session_id: string; max_context_tokens: number | null }
   | { req: "set_reasoning_effort"; session_id: string; effort: string }
-  | { req: "compact"; session_id: string }
+  | { req: "compact"; session_id: string; instructions?: string }
   | { req: "rename_session"; session_id: string; title?: string }
   | { req: "set_session_env"; session_id: string; env: Record<string, string> }
   | { req: "set_session_saved"; session_id: string; saved: boolean; label?: string }

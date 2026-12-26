@@ -56,6 +56,15 @@ pub(crate) fn failed_event(failure: CompactionFailure) -> ServerEvent {
     }
 }
 
+/// Only the reason. The answer to a compact request also has marks and numbers
+/// for the terminal.
+pub(super) fn plain_reason(answer: &str) -> &str {
+    let first = answer.lines().next().unwrap_or(answer);
+    first
+        .trim_start_matches("⚠ ")
+        .trim_start_matches("**Cannot compact:** ")
+}
+
 /// Wait until the running summary of a chat is saved or given up, then tell the
 /// windows that show the chat, or keep the result for the next one.
 pub(super) async fn finish_compaction(

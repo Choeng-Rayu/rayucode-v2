@@ -1180,12 +1180,14 @@ where
     let subagent_default_supported = daemon_caps
         .iter()
         .any(|cap| cap == rayucode_harness_api::SUBAGENT_DEFAULT_CAPABILITY);
-    let project_init_supported = daemon_caps
-        .iter()
-        .any(|cap| cap == rayucode_harness_api::PROJECT_INIT_CAPABILITY);
-    let compaction_outcome_supported = daemon_caps
-        .iter()
-        .any(|cap| cap == rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY);
+    // The bridge only passes these on.
+    let passed_on = [
+        rayucode_harness_api::PROJECT_INIT_CAPABILITY,
+        rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY,
+        rayucode_harness_api::CONTEXT_USAGE_CAPABILITY,
+    ]
+    .into_iter()
+    .filter(|known| daemon_caps.iter().any(|cap| cap == known));
     let effective_product = if shared_daemon_supported {
         requested_product.unwrap_or(process_product)
     } else {
@@ -1295,14 +1297,7 @@ where
                 subagent_default_supported
                     .then(|| rayucode_harness_api::SUBAGENT_DEFAULT_CAPABILITY.to_string()),
             )
-            .chain(
-                project_init_supported
-                    .then(|| rayucode_harness_api::PROJECT_INIT_CAPABILITY.to_string()),
-            )
-            .chain(
-                compaction_outcome_supported
-                    .then(|| rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY.to_string()),
-            )
+            .chain(passed_on.map(str::to_string))
             .collect(),
         },
     );

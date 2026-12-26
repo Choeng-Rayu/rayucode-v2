@@ -180,6 +180,35 @@ fn project_init_v1_23_capability_and_mixed_version_compat() {
 }
 
 #[test]
+fn context_usage_v1_25_wire_shape() {
+    const { assert!(API_VERSION_MINOR >= 25) };
+    assert_eq!(CONTEXT_USAGE_CAPABILITY, "context_usage_v1");
+    assert_eq!(
+        "autocompact".parse::<RuntimeCommand>().unwrap(),
+        RuntimeCommand::Autocompact
+    );
+    let compact = |instructions: Option<&str>| ApiRequest::Compact {
+        session_id: "ses_1".into(),
+        instructions: instructions.map(str::to_string),
+    };
+    for (request, wire) in [
+        (
+            compact(None),
+            serde_json::json!({"req": "compact", "session_id": "ses_1"}),
+        ),
+        (
+            compact(Some("keep the API schema")),
+            serde_json::json!({
+                "req": "compact", "session_id": "ses_1", "instructions": "keep the API schema",
+            }),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ApiRequest>(wire).unwrap(), request);
+    }
+}
+
+#[test]
 fn compaction_outcome_v1_24_wire_shape() {
     assert!(API_VERSION_MINOR >= 24);
     assert_eq!(COMPACTION_OUTCOME_CAPABILITY, "compaction_outcome_v1");

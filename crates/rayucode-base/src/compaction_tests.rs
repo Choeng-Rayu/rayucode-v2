@@ -3,7 +3,7 @@ use crate::provider::{EventStream, Provider};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-struct MockSummaryProvider;
+pub(super) struct MockSummaryProvider;
 
 #[async_trait::async_trait]
 impl Provider for MockSummaryProvider {
@@ -284,7 +284,7 @@ async fn test_guard_between_80_and_95_starts_background_only() {
     let mut manager = CompactionManager::new().with_budget(1_000);
     let mut messages = Vec::new();
     for i in 0..20 {
-        messages.push(make_text_message(Role::User, &format!("msg {}", i)));
+        messages.push(make_text_message(Role::User, &format!("{i:0>60}")));
         manager.notify_message_added();
     }
     // 85% usage — above 80% threshold but below 95% critical
@@ -1330,11 +1330,11 @@ async fn refused_compaction_keeps_original_messages_issue_2089() {
             )
         })
         .collect();
-    let err =
-        generate_compaction_artifact(Arc::new(RefusingSummaryProvider), messages.clone(), None)
-            .await
-            .err()
-            .expect("refused summary must fail");
+    let provider = Arc::new(RefusingSummaryProvider);
+    let err = generate_compaction_artifact(provider, messages.clone(), None, None)
+        .await
+        .err()
+        .expect("refused summary must fail");
     assert!(format!("{err:#}").contains("guardrail"), "{err:#}");
 
     let mut manager = CompactionManager::new().with_budget(1_000);

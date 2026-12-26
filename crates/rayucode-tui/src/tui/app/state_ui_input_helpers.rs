@@ -154,7 +154,11 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/plan", "Create a plan-only response as a plan card"),
     RegisteredCommand::public("/improve", "Autonomously improve the repository"),
     RegisteredCommand::public("/refactor", "Run a safe refactor loop"),
-    RegisteredCommand::public("/compact", "Compact context"),
+    RegisteredCommand::public("/compact", "Summarize older messages to free up context"),
+    RegisteredCommand::public(
+        "/autocompact",
+        "Choose when chats on this model compact by themselves",
+    ),
     RegisteredCommand::public("/fix", "Recover when the model cannot continue"),
     RegisteredCommand::public("/voice", "Voice input: speak, then send (Ctrl+Space)"),
     RegisteredCommand::public("/dictate", "Run configured external dictation command"),
@@ -169,7 +173,7 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/activity", "Open Project Activity Dashboard (Alt+N)"),
     RegisteredCommand::public("/bg", "Open Background Tasks & Watchers dashboard"),
     RegisteredCommand::public("/overnight", "Run a supervised overnight coordinator"),
-    RegisteredCommand::public("/context", "Show the full session context snapshot"),
+    RegisteredCommand::public("/context", "Show what fills the context"),
     RegisteredCommand::public(
         "/init",
         "Initialize or refresh RAYU.md (--deep, --refresh, --force, --dry-run, --status)",
@@ -1004,8 +1008,30 @@ impl App {
             );
         }
 
+        if prefix.starts_with("/context ") {
+            let suggestions = [
+                ("all", "Every file, tool and skill in the context"),
+                ("summary", "What the AI still knows after a compaction"),
+                ("debug", "The state of this window, for support"),
+            ]
+            .map(|(what, help)| (format!("/context {what}"), help));
+            return self.rank_suggestions(input, suggestions.into());
+        }
+
+        if prefix.starts_with("/autocompact ") {
+            let automatic = ("/autocompact auto".into(), "The automatic size");
+            let sizes = crate::compaction::sizes_to_offer(self.context_limit as usize)
+                .into_iter()
+                .map(|size| {
+                    let size = crate::context_usage::short_tokens(size as u64);
+                    (format!("/autocompact {size}"), "Compact at this size")
+                });
+            return self.rank_suggestions(input, std::iter::once(automatic).chain(sizes).collect());
+        }
+
         if prefix.starts_with("/compact ") {
             let suggestions = vec![
+                ("/compact keep".into(), "Say what the summary has to keep"),
                 ("/compact mode".into(), "Show/change compaction mode"),
                 (
                     "/compact mode status".into(),
@@ -1933,6 +1959,8 @@ impl App {
                 | "/refactor"
                 | "/rewind"
                 | "/compact"
+                | "/autocompact"
+                | "/context"
                 | "/compact mode"
                 | "/alignment"
                 | "/latex"

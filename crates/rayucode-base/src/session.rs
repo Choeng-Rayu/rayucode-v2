@@ -8,6 +8,7 @@ pub use crate::storage::{
 use crate::storage::{active_pids_dir, register_active_pid, unregister_active_pid};
 
 mod streaming;
+mod truncate;
 mod window_closures;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1463,14 +1464,6 @@ request in this new forked session, using the inherited conversation only as con
         self.messages = messages;
         self.mark_memory_profile_dirty();
         self.mark_messages_full_dirty();
-    }
-
-    pub fn truncate_messages(&mut self, len: usize) {
-        if len < self.messages.len() {
-            self.messages.truncate(len);
-            self.mark_memory_profile_dirty();
-            self.mark_messages_full_dirty();
-        }
     }
 
     /// Drop oversized inline images from the stored transcript, oldest-first,

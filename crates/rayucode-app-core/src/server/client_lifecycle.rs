@@ -4224,9 +4224,10 @@ pub(super) async fn handle_client(
                 handle_transfer(id, &client_session_id, &agent, &client_event_tx).await;
             }
 
-            Request::Compact { id } => {
+            Request::Compact { id, instructions } => {
                 handle_compact(
                     id,
+                    instructions,
                     &client_session_id,
                     &agent,
                     &sessions,
@@ -4523,6 +4524,10 @@ pub(super) async fn handle_client(
                         if !args.is_empty() && args != ["status".to_string()] { anyhow::bail!("Usage: subscription [status]"); }
                         let data = super::runtime_commands::rayu_credits_data_for(effective_product).await?;
                         return Ok((data.clone(), serde_json::to_string_pretty(&data)?));
+                    }
+                    if super::runtime_context::handles(parsed) {
+                        let live = session_control.provider_handle();
+                        return super::runtime_context::execute(&agent, &client_session_id, live, parsed, &args).await;
                     }
                     // Dispatch lock-free runtime commands BEFORE `agent.try_lock()` so
                     // background polling, approvals, schedules, MCP, features, doctor,

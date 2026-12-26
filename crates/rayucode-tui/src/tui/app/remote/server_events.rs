@@ -217,7 +217,9 @@ fn handle_server_event_inner(
     if let ServerEvent::Error { id, message, .. } = &event
         && remote.finish_runtime_command(*id)
     {
-        app.push_display_message(DisplayMessage::error(message.clone()));
+        if !app_mod::conversation_state::context_commands::explain_older_engine(app, message) {
+            app.push_display_message(DisplayMessage::error(message.clone()));
+        }
         return true;
     }
 
@@ -269,7 +271,11 @@ fn handle_server_event_inner(
             app.session.agent_model_overrides = overrides;
             app.session.subagent_model = snapshot_subagent;
         }
-        app.push_display_message(DisplayMessage::system(message));
+        let compaction = &mut app.remote_compaction;
+        let card = app_mod::conversation_state::context_commands::card_for(
+            compaction, &command, &data, &message,
+        );
+        app.push_display_message(card.unwrap_or_else(|| DisplayMessage::system(message)));
         return true;
     }
 
@@ -3602,12 +3608,16 @@ fn handle_server_event_inner(
             true
         }
         ServerEvent::CompactResult {
+            id,
             message,
             success,
             outcome_follows,
-            ..
         } => {
-            app.handle_compact_result(message, success, outcome_follows);
+            // During a turn this only says that the request was heard, as the
+            // user knows already. Another one comes when the turn is over.
+            if id == 0 || !success || !app.is_processing {
+                app.handle_compact_result(message, success, outcome_follows);
+            }
             true
         }
         ServerEvent::CompactionFailed { trigger, message } => {

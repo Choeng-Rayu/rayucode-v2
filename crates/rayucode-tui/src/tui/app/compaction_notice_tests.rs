@@ -103,7 +103,7 @@ fn progress_stays_and_keeps_moving_until_the_summary_is_used() {
         client.app.status_notice(),
         Some("Context compacted".to_string())
     );
-    assert!(client.last_message().contains("~150,000 tokens"));
+    assert!(client.last_message().contains("150k → ~20k tokens"));
     client.wait(Duration::from_secs(60));
     client.app.status_notice = None;
     assert_eq!(client.app.status_notice(), None);

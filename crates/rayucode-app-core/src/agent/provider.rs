@@ -178,7 +178,7 @@ impl Agent {
     pub async fn effective_context_budget(&self) -> usize {
         let compaction = self.registry.compaction();
         let mut manager = compaction.write().await;
-        manager.set_budget(self.provider.context_window());
+        manager.set_model(&self.provider.model(), self.provider.context_window());
         manager.token_budget()
     }
 
@@ -194,14 +194,16 @@ impl Agent {
             return Err(error);
         }
         manager.set_context_cap_override(cap);
-        manager.set_budget(self.provider.context_window());
+        manager.set_model(&self.provider.model(), self.provider.context_window());
         Ok(manager.token_budget())
     }
 
-    fn refresh_compaction_budget(&self) {
+    pub(crate) fn refresh_compaction_budget(&self) {
         let compaction = self.registry.compaction();
         match compaction.try_write() {
-            Ok(mut manager) => manager.set_budget(self.provider.context_window()),
+            Ok(mut manager) => {
+                manager.set_model(&self.provider.model(), self.provider.context_window())
+            }
             Err(_) => crate::logging::warn(
                 "Could not refresh compaction token budget after provider change: compaction manager is busy",
             ),
@@ -258,6 +260,7 @@ impl Agent {
         selection: &crate::provider::RouteSelection,
         source: crate::provider::ProviderModelSelectionSource,
     ) -> Result<()> {
+        let earlier = self.provider.fork();
         self.provider.set_route_selection(selection)?;
         let resolved_model = self.provider.model();
         self.session.provider_key = Some(selection.runtime_key.stable_id());
@@ -267,6 +270,7 @@ impl Agent {
         let event = crate::provider::ProviderStateEvent::selected_model(source, resolved_model);
         self.provider_runtime_state.apply(event);
         self.refresh_compaction_budget();
+        self.remember_earlier_model(earlier);
         self.persist_session_best_effort("route selection");
         self.log_env_snapshot("set_route_selection");
         Ok(())
@@ -284,6 +288,7 @@ impl Agent {
         model: &str,
         source: crate::provider::ProviderModelSelectionSource,
     ) -> Result<()> {
+        let earlier = self.provider.fork();
         crate::provider::set_model_with_auth_refresh(self.provider.as_ref(), model)?;
         let resolved_model = self.provider.model();
         let provider_name = if self
@@ -321,6 +326,7 @@ impl Agent {
         let event = crate::provider::ProviderStateEvent::selected_model(source, resolved_model);
         self.provider_runtime_state.apply(event);
         self.refresh_compaction_budget();
+        self.remember_earlier_model(earlier);
         self.persist_session_best_effort("model selection");
         self.log_env_snapshot("set_model");
         Ok(())

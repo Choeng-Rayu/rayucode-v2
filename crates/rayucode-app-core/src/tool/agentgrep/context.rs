@@ -161,7 +161,7 @@ pub(super) fn build_harness_context_from_session(
     let compaction_cutoff = session
         .compaction
         .as_ref()
-        .map(|state| crate::compaction::summarized_messages(state).min(total_messages));
+        .map(|state| crate::compaction::incomplete_before(state).min(total_messages));
     let mut file_mtime_cache = HashMap::new();
 
     let mut context = AgentGrepHarnessContext {
