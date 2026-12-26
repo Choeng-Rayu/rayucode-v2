@@ -95,3 +95,40 @@ fn a_picture_name_cannot_hide_a_program() {
     let notice = app.status_notice().unwrap_or_default();
     assert!(notice.starts_with("Could not open tool: "), "{notice}");
 }
+
+#[test]
+fn a_path_in_your_own_message_opens_like_one_in_an_answer() {
+    let _lock = scroll_render_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path().join("src/main.rs"), b"fn main() {}\n");
+    let mut app = app_in(dir.path());
+    app.display_messages = vec![DisplayMessage::user(
+        "First read src/missing.rs and @src/main.rs:1 please",
+    )];
+    app.bump_display_messages_version();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
+    let screen = render_and_snap(&app, &mut terminal);
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("First read"))
+        .expect("the message is on the screen");
+
+    for (path, opens) in [("src/missing.rs", false), ("src/main.rs", true)] {
+        let before = &line[..line.find(path).unwrap()];
+        let column = unicode_width::UnicodeWidthStr::width(before) as u16 + 1;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse_event(MouseEvent {
+                kind,
+                column,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        let opened = app.side_panel.focused_page().map(|page| &page.title[..]);
+        assert_eq!(opened == Some("main.rs"), opens, "{path}: {opened:?}");
+    }
+}
