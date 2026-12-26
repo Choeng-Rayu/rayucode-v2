@@ -29,6 +29,11 @@ impl Drop for Home {
     }
 }
 
+/// Without a limit of the user, the whole window can be used.
+fn size_of(cfg: &CompactionConfig, model: Option<&str>, window: usize) -> usize {
+    auto_compact_at(cfg, model, window, window)
+}
+
 #[test]
 fn every_window_gets_its_own_automatic_size() {
     let cfg = CompactionConfig::default();
@@ -39,8 +44,8 @@ fn every_window_gets_its_own_automatic_size() {
         (200_000, 160_000),
         (128_000, 102_400),
     ] {
-        assert_eq!(auto_compact_at(&cfg, Some(OPUS), window), size, "{window}");
-        assert_eq!(auto_compact_at(&cfg, None, window), size, "{window}");
+        assert_eq!(size_of(&cfg, Some(OPUS), window), size, "{window}");
+        assert_eq!(size_of(&cfg, None, window), size, "{window}");
     }
 }
 
@@ -59,7 +64,7 @@ fn the_automatic_size_stays_below_a_price_step() {
             ("us.anthropic.claude-haiku-5-5", 1_000_000),
             ("us.openai.gpt-6.2-sol", 1_000_000),
         ]
-        .map(|(model, window)| auto_compact_at(cfg, Some(model), window))
+        .map(|(model, window)| size_of(cfg, Some(model), window))
     };
     assert_eq!(
         sizes(&cfg),
@@ -85,8 +90,11 @@ fn the_automatic_size_stays_below_a_price_step() {
         ("gpt-", 1_000_000, 400_000),
         ("gpt-6.3-astra", 272_000, 217_600),
     ] {
-        assert_eq!(auto_compact_at(&cfg, Some(model), window), size, "{model}");
+        assert_eq!(size_of(&cfg, Some(model), window), size, "{model}");
     }
+    // The price depends on the model, also if the user allows less of its window.
+    let allowed = |budget| auto_compact_at(&cfg, Some("gpt-6.3-astra"), 1_000_000, budget);
+    assert_eq!([500_000, 300_000].map(allowed), [245_000, 240_000]);
     // A limit that the user set for all models, or for this one, wins.
     cfg.reactive_threshold_tokens = 350_000;
     assert_eq!(sizes(&cfg)[0], 350_000);
@@ -99,13 +107,14 @@ fn the_automatic_size_stays_below_a_price_step() {
 fn a_chosen_size_only_counts_for_its_model() {
     let mut cfg = CompactionConfig::default();
     cfg.models.insert(OPUS.into(), 700_000);
-    let at = |model, window| auto_compact_at(&cfg, Some(model), window);
+    let at = |model, window| size_of(&cfg, Some(model), window);
     assert_eq!(at(OPUS, 1_000_000), 700_000);
     assert_eq!(at("Claude-Opus-5-5@another-route", 1_000_000), 700_000);
     assert_eq!(at("claude-opus-5.5", 1_000_000), 400_000);
     assert_eq!(at(HAIKU, 200_000), 160_000);
-    // There is always some room left to write the summary.
-    assert_eq!(at(OPUS, 200_000), 180_000);
+    // There is always some room left to write the summary, and from 90% on tools
+    // would hold back their results.
+    assert_eq!(at(OPUS, 200_000), 170_000);
 }
 
 #[test]
@@ -224,4 +233,30 @@ fn a_size_for_one_model_keeps_the_other_settings() {
     assert_eq!(saved.models.get(OPUS), Some(&600_000));
     assert_eq!(saved.models.get("gpt-6.3-astra"), Some(&300_000));
     assert!(Config::set_model_auto_compact("  ", Some(1)).is_err());
+}
+
+/// Instructions and tools alone can reach a small limit. Then a summary with
+/// every request would cost a lot and free nothing.
+#[tokio::test]
+async fn nothing_is_summarized_when_that_would_free_hardly_anything() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = Home::new();
+    let start = |older: usize| {
+        let mut messages = vec![Message::user(&"x".repeat(older)); 4];
+        messages.extend(vec![Message::user("short"); 10]);
+        let mut manager = CompactionManager::new();
+        manager.set_mode(crate::config::CompactionMode::Reactive);
+        manager.set_model(OPUS, 1_000_000);
+        messages
+            .iter()
+            .for_each(|m| manager.notify_message_added_with(m));
+        manager.update_observed_input_tokens(450_000);
+        manager.maybe_start_compaction_with(
+            &messages,
+            Arc::new(crate::compaction::tests::MockSummaryProvider),
+        );
+        manager.is_compacting()
+    };
+    assert!(!start(100));
+    assert!(start(10_000));
 }

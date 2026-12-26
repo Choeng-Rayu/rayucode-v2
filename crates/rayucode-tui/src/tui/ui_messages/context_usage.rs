@@ -111,7 +111,7 @@ impl ContextCard {
             .into_iter()
             .find(|columns| 2 * columns - 1 + GAP + LIST_WIDTH <= width);
         let Some(columns) = columns else {
-            let columns = width.min(40).max(1);
+            let columns = width.clamp(1, 40);
             let mut lines = vec![Line::from(self.map(columns, 1).remove(0))];
             lines.extend(list.into_iter().map(Line::from));
             return lines;

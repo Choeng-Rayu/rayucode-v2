@@ -33,7 +33,7 @@ pub(super) fn tip(usage: &ContextUsage) -> Option<String> {
     }
     if usage.compactable >= 20_000 && of_used(usage.compactable) >= 0.3 {
         return Some(format!(
-            "Older messages take {}. /compact turns them into a short summary.",
+            "/compact would free about {}. It turns older messages into a short summary.",
             short_tokens(usage.compactable)
         ));
     }

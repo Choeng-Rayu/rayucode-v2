@@ -33,7 +33,8 @@ estimate. It is fitted to the counted size, so the list adds up to it.
 ## Compact now
 
 `/compact` lets the AI write a summary of the older messages and work on from it.
-You can go on while the summary is written, and still see every message.
+You can go on while the summary is written, and still see every message. If the AI
+is working, the chat is compacted as soon as it has finished.
 `/context summary` shows the summary that the AI works from.
 
 `/compact <what to keep>` tells the AI what the summary must not lose, for
@@ -52,13 +53,17 @@ What the AI still has afterwards:
 - the summary: goals, decisions, files, errors and their fixes, open work, and
   the next step
 - the last 10 messages. Tool results in them that are longer than 4,000
-  characters are shortened to their beginning and end, except the newest one
+  characters are shortened to their beginning and end. The newest ones stay
+  complete, because the AI still works with them
 - Rayu's instructions, the tools, the skills and your instruction files
 - open todos, the list of files changed in this chat, and the active skill
 
 What it no longer has: the text of files it read earlier, long tool results, and
 small details of older messages. It reads a file again when it needs it, and can
 search the whole conversation.
+
+`/rewind` can also go back to a message that is only in the summary. The summary
+is dropped then, and the AI gets the messages up to that one back, word for word.
 
 ## Rayu compacts by itself
 
@@ -78,7 +83,7 @@ long. For their models, the automatic limit stays below that point:
 | Models with a smaller window | e.g. 200k | 80%, e.g. 160k | |
 
 `/autocompact` shows the limit of the current model. `/autocompact 300k` chooses
-another one: `300k`, `1M`, `250000` or `50%`, at least 50k, and at most 90% of the
+another one: `300k`, `1M`, `250000` or `50%`, at least 50k, and at most 85% of the
 window because writing the summary needs some room. It counts in all chats on this
 model, also in those that are open. `/autocompact auto` goes back.
 

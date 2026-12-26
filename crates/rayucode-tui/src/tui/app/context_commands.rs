@@ -64,11 +64,13 @@ pub(in crate::tui::app) async fn handle_remote(
                 .runtime_command("context", vec!["usage".into()])
                 .await?;
             app.remote_compaction.show_all_of_context = all;
+            app.remote_compaction.asked_for_context = true;
         }
         Some(Command::Summary) => {
             remote
                 .runtime_command("context", vec!["summary".into()])
                 .await?;
+            app.remote_compaction.asked_for_context = true;
         }
         Some(Command::AutoCompact(size)) => {
             remote.runtime_command("autocompact", size).await?;
@@ -98,6 +100,23 @@ fn show_help(app: &mut App, topic: &str) {
     }
 }
 
+/// Whether `error` came from an engine on another computer that is older than
+/// this window. It knows `context` only without anything behind it.
+pub(in crate::tui::app) fn explain_older_engine(app: &mut App, error: &str) -> bool {
+    let asked = std::mem::take(&mut app.remote_compaction.asked_for_context);
+    if !asked || !error.contains("accepts only") {
+        return false;
+    }
+    app.push_display_message(
+        DisplayMessage::system(
+            "The Rayu of this chat is older than this window, so it cannot tell what fills the context. Update it there: rayu update\nThis is what this window knows:",
+        )
+        .with_title("Context"),
+    );
+    show_state(app);
+    true
+}
+
 /// How an answer of the engine is shown, if it is for one of these commands. An
 /// older engine on another computer answers `/context` in words.
 pub(in crate::tui::app) fn card_for(
@@ -112,6 +131,7 @@ pub(in crate::tui::app) fn card_for(
     if command != "context" {
         return None;
     }
+    state.asked_for_context = false;
     if data.get("summary").is_some() {
         return Some(DisplayMessage::system(text).with_title("Context"));
     }

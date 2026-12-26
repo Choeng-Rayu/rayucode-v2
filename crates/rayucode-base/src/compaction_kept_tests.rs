@@ -111,6 +111,56 @@ async fn new_messages_are_never_shortened() {
     assert!(new.iter().all(|text| text.len() > 30_000));
 }
 
+/// The AI calls several tools at once, and has not seen any of the results yet.
+#[test]
+fn all_results_of_the_last_calls_stay_complete() {
+    let mut messages = work(0..20);
+    let calls: Vec<_> = (20..28)
+        .flat_map(|n| result(n, format!("start {n} {}", "x".repeat(30_000))))
+        .collect();
+    let (asked, answers): (Vec<_>, Vec<_>) = calls
+        .into_iter()
+        .partition(|message| message.role == Role::Assistant);
+    let mut together = asked[0].clone();
+    together.content = asked.into_iter().flat_map(|ask| ask.content).collect();
+    messages.push(together);
+    messages.extend(answers);
+
+    let mut manager = CompactionManager::new();
+    manager.seed_restored_messages_with(&messages);
+    manager.set_budget(100_000);
+    manager.hard_compact_with(&messages).unwrap();
+    let sent = manager.messages_for_api_with(&messages);
+    let new: Vec<_> = results(&sent).into_iter().rev().take(8).collect();
+    assert!(new.iter().all(|text| text.len() > 30_000));
+}
+
+#[tokio::test]
+async fn new_messages_after_going_back_stay_complete() {
+    let _lock = crate::storage::lock_test_env();
+    let mut messages = work(0..20);
+    let mut manager = compacted(&messages).await;
+    manager.messages_for_api_with(&messages);
+    assert_eq!(
+        manager.persisted_state().unwrap().shortened_before,
+        Some(38)
+    );
+
+    // /rewind drops the last four messages, and the AI works on from there.
+    messages.truncate(36);
+    messages.push(Message::user("try something else"));
+    let sent = manager.messages_for_api_with(&messages);
+    assert!(results(&sent).iter().all(|text| text.len() < 4_000));
+    messages.extend(work(20..22));
+    let sent = manager.messages_for_api_with(&messages);
+    let new: Vec<_> = results(&sent).into_iter().rev().take(2).collect();
+    assert!(new.iter().all(|text| text.len() > 30_000));
+    assert_eq!(
+        manager.persisted_state().unwrap().shortened_before,
+        Some(37)
+    );
+}
+
 #[test]
 fn records_of_older_versions_shorten_nothing() {
     let state: crate::session::StoredCompactionState = serde_json::from_value(serde_json::json!({
@@ -155,5 +205,9 @@ fn rewinding_makes_room_for_new_messages() {
         shortened_before: Some(38),
     });
     session.truncate_messages(30);
-    assert_eq!(session.compaction.unwrap().shortened_before, Some(30));
+    let kept = session.compaction.as_ref().unwrap();
+    assert_eq!(kept.shortened_before, Some(30));
+    // The summary also covers what is dropped now.
+    session.truncate_messages(19);
+    assert_eq!(session.compaction, None);
 }

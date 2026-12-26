@@ -7,10 +7,6 @@
 
 use super::*;
 
-/// So many of the newest messages keep their results as they are: the last call
-/// of a tool and its result.
-const COMPLETE_MESSAGES: usize = 2;
-
 /// Longer results are shortened to about this many characters.
 const MAX_RESULT_CHARS: usize = 4_000;
 
@@ -60,10 +56,57 @@ pub fn sent_char_count(index: usize, content: &[ContentBlock], shortened_before:
         .sum()
 }
 
+/// Results before this message are shortened by a compaction that is made now.
+/// The AI may not have seen the results of its last calls yet, and there can be
+/// many of them. So everything from those calls on stays complete.
+pub(crate) fn shortened_before<'a>(
+    contents: impl DoubleEndedIterator<Item = &'a [ContentBlock]> + ExactSizeIterator,
+) -> usize {
+    let messages = contents.len();
+    let calls = |content: &[ContentBlock]| {
+        content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+    };
+    contents
+        .enumerate()
+        .rev()
+        .find_map(|(index, content)| calls(content).then_some(index))
+        .unwrap_or(messages)
+}
+
+fn contents(
+    messages: &[Message],
+) -> impl DoubleEndedIterator<Item = &[ContentBlock]> + ExactSizeIterator {
+    messages.iter().map(|message| message.content.as_slice())
+}
+
 impl CompactionManager {
-    /// A compaction is made now, while the chat has so many messages.
-    pub(super) fn shortened_before_for(messages: usize) -> usize {
-        messages.saturating_sub(COMPLETE_MESSAGES)
+    pub(super) fn shortened_before_in(messages: &[Message]) -> usize {
+        shortened_before(contents(messages))
+    }
+
+    /// Characters that a compaction of the oldest `cutoff` active messages takes
+    /// out of the requests: those messages, and the long results after them.
+    pub(super) fn chars_to_free(&self, active: &[Message], cutoff: usize) -> usize {
+        let shortened = Self::shortened_before_in(active);
+        contents(active)
+            .enumerate()
+            .map(|(index, content)| {
+                let now =
+                    sent_char_count(self.compacted_count + index, content, self.shortened_before);
+                match index < cutoff {
+                    true => now,
+                    false => now.saturating_sub(sent_char_count(index, content, shortened)),
+                }
+            })
+            .sum()
+    }
+
+    /// The same as [`crate::session::Session::keep_new_messages_complete`], for
+    /// a chat that is open.
+    pub(super) fn keep_new_messages_complete(&mut self, messages: usize) {
+        self.shortened_before = self.shortened_before.min(messages);
     }
 
     /// The messages after the summary, as they are sent.

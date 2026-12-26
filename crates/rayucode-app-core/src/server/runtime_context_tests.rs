@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::await_holding_lock))]
+
 use super::*;
 use crate::context_usage::PartId;
 use crate::message::{ContentBlock, Message, Role, ToolDefinition};
@@ -164,7 +166,7 @@ async fn a_size_is_kept_for_its_model_only() {
 
     let (_, text) = run(&mut opus, auto, &["1M"]).await.unwrap();
     assert!(
-        text.contains("at 900k") && text.contains("the most for this model"),
+        text.contains("at 850k") && text.contains("the most for this model"),
         "{text}"
     );
     let (_, text) = run(&mut opus, auto, &["auto"]).await.unwrap();

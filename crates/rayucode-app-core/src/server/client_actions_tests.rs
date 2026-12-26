@@ -462,6 +462,11 @@ fn clone_split_session_with_boundary_truncates_by_index_and_id() {
         mk_msg("m3", crate::message::Role::User, "third"),
         mk_msg("m4", crate::message::Role::Assistant, "fourth"),
     ];
+    parent.compaction = Some(crate::session::StoredCompactionState {
+        compacted_count: 1,
+        shortened_before: Some(4),
+        ..Default::default()
+    });
     parent.save().unwrap();
 
     // Index boundary: through m2 (0-based index 1) -> keeps m1, m2 + appended fork notice (3 msgs)
@@ -471,6 +476,8 @@ fn clone_split_session_with_boundary_truncates_by_index_and_id() {
     assert_eq!(by_idx.messages.len(), 3);
     assert_eq!(by_idx.messages[0].id, "m1");
     assert_eq!(by_idx.messages[1].id, "m2");
+    // The next results of this chat are new, so they must not be shortened.
+    assert_eq!(by_idx.compaction.unwrap().shortened_before, Some(2));
 
     // Message-ID boundary: through "m3" -> keeps m1, m2, m3 + appended fork notice (4 msgs)
     let (by_id_id, _) =

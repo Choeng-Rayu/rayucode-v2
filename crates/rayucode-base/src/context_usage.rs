@@ -5,7 +5,7 @@
 //! request, or what the last compaction left over. How it splits up can only be
 //! estimated from the length of the texts, so the parts are fitted to that size.
 
-use crate::compaction::{CHARS_PER_TOKEN, RECENT_TURNS_TO_KEEP, sent_char_count};
+use crate::compaction::{CHARS_PER_TOKEN, RECENT_TURNS_TO_KEEP, sent_char_count, shortened_before};
 use crate::message::{ContentBlock, Role, ToolDefinition};
 use crate::session::{Session, StoredDisplayRole};
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,9 @@ pub struct AutoCompact {
     /// Other sizes worth offering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sizes: Vec<u64>,
+    /// The user allows this chat no more than that.
+    #[serde(skip)]
+    pub cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +120,7 @@ pub struct ContextUsage {
     pub auto_compact: Option<AutoCompact>,
     /// Only parts that take any space.
     pub parts: Vec<ContextPart>,
-    /// Tokens of older messages that `/compact` turns into a short summary.
+    /// Tokens that `/compact` would free, without counting the new summary.
     #[serde(default)]
     pub compactable: u64,
     /// The most useful thing the user can do now.
@@ -186,8 +189,8 @@ pub struct Estimate {
     /// The first request of the chat: its tokens, counted by the provider, and
     /// the characters of its messages. The rest of it were the fixed parts.
     first_request: Option<(u64, usize)>,
-    /// Characters of the messages that do not stay as they are in a compaction.
-    older: usize,
+    /// Characters that a compaction would take out of the requests.
+    to_free: usize,
     working_dir: Option<String>,
 }
 
@@ -220,11 +223,13 @@ impl Estimate {
         let summary = compaction.map_or(0, crate::compaction::summary_tokens);
         self.add(PartId::Summary, "Summary", summary * CHARS_PER_TOKEN);
         let summarized = compaction.map_or(0, crate::compaction::summarized_messages);
-        let shortened_before = compaction
+        let shortened = compaction
             .and_then(|state| state.shortened_before)
             .unwrap_or(0);
 
         let recent = session.messages.len().saturating_sub(RECENT_TURNS_TO_KEEP);
+        let shortened_next =
+            shortened_before(session.messages.iter().map(|m| m.content.as_slice()));
         let mut results = HashMap::new();
         let mut earlier_chars = 0;
         for (index, message) in session.messages.iter().enumerate() {
@@ -241,10 +246,17 @@ impl Estimate {
                     results.insert(id.as_str(), self.result_of(name, input));
                 }
                 let block_alone = std::slice::from_ref(block);
-                let chars = sent_char_count(index, block_alone, shortened_before);
+                let chars = sent_char_count(index, block_alone, shortened);
                 earlier_chars += chars;
-                if index >= summarized && index < recent {
-                    self.older += chars;
+                if index >= summarized {
+                    self.to_free += match index < recent {
+                        true => chars,
+                        false => chars.saturating_sub(sent_char_count(
+                            index,
+                            block_alone,
+                            shortened_next,
+                        )),
+                    };
                 }
                 if index >= summarized {
                     let (part, name) = match block {
@@ -369,7 +381,7 @@ impl Estimate {
             measured: total.is_some_and(|size| size.measured),
             auto_compact,
             parts,
-            compactable: (self.older as f64 / CHARS_PER_TOKEN as f64 * chat_scale) as u64,
+            compactable: (self.to_free as f64 / CHARS_PER_TOKEN as f64 * chat_scale) as u64,
             tip: None,
         };
         usage.tip = report::tip(&usage);
@@ -433,10 +445,11 @@ fn biggest_first(items: &HashMap<String, usize>, size: impl Fn(usize) -> f64) ->
 }
 
 impl AutoCompact {
-    /// The live settings for a chat on `model` with this much room.
-    pub fn of(model: &str, budget: usize) -> Self {
+    /// The live settings for a chat on `model`, which has this `cap`.
+    pub fn of(model: &str, window: usize, cap: Option<usize>) -> Self {
         let mut manager = crate::compaction::CompactionManager::new();
-        manager.set_model(model, budget);
+        manager.set_context_cap_override(cap);
+        manager.set_model(model, window);
         manager.auto_compact()
     }
 }

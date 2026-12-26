@@ -34,7 +34,12 @@ pub(super) async fn execute(
     command: RuntimeCommand,
     args: &[String],
 ) -> Result<(Value, String)> {
-    if let Ok(mut agent) = tokio::time::timeout(AGENT_WAIT, agent.lock()).await {
+    // Waiting for a turn would only delay the next request, such as a stop.
+    let wait = match crate::turn_cancel_registry::has_active_turn(session_id) {
+        true => Duration::ZERO,
+        false => AGENT_WAIT,
+    };
+    if let Ok(mut agent) = tokio::time::timeout(wait, agent.lock()).await {
         return execute_with(&mut agent, command, args).await;
     }
     let just_started =
@@ -85,9 +90,8 @@ pub(super) async fn execute_with(
 }
 
 fn refresh_limit(usage: &mut ContextUsage) {
-    if usage.auto_compact.is_some() {
-        let live = AutoCompact::of(&usage.model, usage.window as usize);
-        usage.auto_compact = Some(live);
+    if let Some(auto) = &mut usage.auto_compact {
+        *auto = AutoCompact::of(&usage.model, usage.window as usize, auto.cap);
     }
 }
 

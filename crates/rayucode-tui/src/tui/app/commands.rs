@@ -2101,14 +2101,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
             return true;
         };
 
-        let current_count = app.session.rewind_target_count();
-        let restored = snapshot.visible_message_count.saturating_sub(current_count);
-        app.session.replace_messages(snapshot.messages);
-        app.provider_session_id = snapshot.provider_session_id;
-        app.session.provider_session_id = snapshot.session_provider_session_id;
-        app.session.updated_at = chrono::Utc::now();
-        let provider_messages = app.session.messages_for_provider_uncached();
-        app.replace_provider_messages(provider_messages);
+        let restored = snapshot.restore(app);
 
         app.clear_display_messages();
         // Drop any streaming mermaid preview tied to the transcript being
@@ -2178,12 +2171,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         match num_str.parse::<usize>() {
             Ok(n) if n > 0 && n <= visible_count => {
                 let removed = visible_count - n;
-                app.rewind_undo_snapshot = Some(LocalRewindUndoSnapshot {
-                    messages: app.session.messages.clone(),
-                    provider_session_id: app.provider_session_id.clone(),
-                    session_provider_session_id: app.session.provider_session_id.clone(),
-                    visible_message_count: visible_count,
-                });
+                app.rewind_undo_snapshot = Some(LocalRewindUndoSnapshot::of(app, visible_count));
                 app.session.truncate_messages(targets[n - 1] + 1);
                 let provider_messages = app.session.messages_for_provider_uncached();
                 app.replace_provider_messages(provider_messages);

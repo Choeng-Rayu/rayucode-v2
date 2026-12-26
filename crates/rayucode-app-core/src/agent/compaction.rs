@@ -47,7 +47,7 @@ impl Agent {
             .session
             .compaction
             .as_ref()
-            .map_or(0, crate::compaction::summarized_messages);
+            .map_or(0, crate::compaction::incomplete_before);
         crate::tool::exposure_store::advance_compaction(
             &self.session.id,
             covers_up_to,
@@ -146,6 +146,10 @@ impl Agent {
             if self.is_graceful_shutdown() {
                 compaction.write().await.stop_summary_by_earlier_model();
                 crate::server::live_status::set_compacting(&self.session.id, false);
+                tell(crate::protocol::ServerEvent::CompactionFailed {
+                    trigger: "model_switch".to_string(),
+                    message: "it was stopped".to_string(),
+                });
                 return;
             }
         }
@@ -561,6 +565,7 @@ impl Agent {
         if let Ok(mut manager) = compaction.try_write() {
             manager.update_observed_input_tokens(observed);
             manager.push_token_snapshot(observed);
+            manager.forget_earlier_model();
         };
     }
 

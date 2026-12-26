@@ -284,7 +284,7 @@ async fn test_guard_between_80_and_95_starts_background_only() {
     let mut manager = CompactionManager::new().with_budget(1_000);
     let mut messages = Vec::new();
     for i in 0..20 {
-        messages.push(make_text_message(Role::User, &format!("msg {}", i)));
+        messages.push(make_text_message(Role::User, &format!("{i:0>60}")));
         manager.notify_message_added();
     }
     // 85% usage — above 80% threshold but below 95% critical

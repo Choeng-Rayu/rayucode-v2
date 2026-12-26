@@ -1280,18 +1280,36 @@ pub(super) fn handle_compact(
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     window: super::compaction_finish::AskingWindow,
 ) {
-    let reply = {
+    let tell = {
         let tx = window.event_tx.clone();
-        move |message: String, success: bool| {
-            let _ = tx.send(ServerEvent::CompactResult {
-                id,
-                message,
-                success,
-                outcome_follows: success,
-            });
+        move |id: u64, message: String, success: bool| {
+            let event = match success || id != 0 {
+                true => ServerEvent::CompactResult {
+                    id,
+                    message,
+                    success,
+                    outcome_follows: success,
+                },
+                // The request has its answer already, so this is the outcome.
+                false => ServerEvent::CompactionFailed {
+                    trigger: "manual".to_string(),
+                    message: super::compaction_finish::plain_reason(&message).to_string(),
+                },
+            };
+            if tx.send(event).is_err() {
+                crate::logging::debug("The window that asked for a compaction is closed");
+            }
         }
     };
-    let refuse = reply.clone();
+    // A turn can take many minutes. The user has to know at once that they were
+    // heard, and in the apps other requests wait for this answer.
+    let waits_for_turn = crate::turn_cancel_registry::has_active_turn(session_id);
+    if waits_for_turn {
+        let message = "The chat is compacted as soon as the AI has finished this turn.";
+        tell(id, message.to_string(), true);
+    }
+    let id = if waits_for_turn { 0 } else { id };
+    let refuse = tell.clone();
     let agent = Arc::downgrade(agent);
     let chat = session_id.to_string();
     let sessions = Arc::clone(sessions);
@@ -1299,16 +1317,16 @@ pub(super) fn handle_compact(
     let accepted = crate::runtime_activity::spawn_session(session_id, async move {
         let closed = "This chat was closed before it could be compacted.";
         let Some(agent) = agent.upgrade() else {
-            return reply(closed.to_string(), false);
+            return tell(id, closed.to_string(), false);
         };
         let mut agent_guard = agent.lock().await;
         if Arc::strong_count(&agent) == 1 {
-            return reply(closed.to_string(), false);
+            return tell(id, closed.to_string(), false);
         }
         let (message, success) = agent_guard.request_manual_compaction(instructions);
         // Sent before the agent is free again, so the end of the compaction
         // can never be reported ahead of its start.
-        reply(message, success);
+        tell(id, message, success);
         drop(agent_guard);
         drop(agent);
         if !success {
@@ -1328,6 +1346,7 @@ pub(super) fn handle_compact(
     });
     if accepted.is_none() {
         refuse(
+            id,
             "Rayu is restarting right now. Try again in a moment.".into(),
             false,
         );

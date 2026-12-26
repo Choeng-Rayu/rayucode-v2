@@ -8,6 +8,41 @@ pub(super) mod context_commands;
 #[path = "session_state_report.rs"]
 mod session_state_report;
 
+/// What `/rewind undo` brings back, in a window that runs without the engine.
+#[derive(Debug, Clone)]
+pub(super) struct LocalRewindUndoSnapshot {
+    messages: Vec<StoredMessage>,
+    compaction: Option<crate::session::StoredCompactionState>,
+    provider_session_id: Option<String>,
+    session_provider_session_id: Option<String>,
+    visible_message_count: usize,
+}
+
+impl LocalRewindUndoSnapshot {
+    pub(super) fn of(app: &App, visible_message_count: usize) -> Self {
+        Self {
+            messages: app.session.messages.clone(),
+            compaction: app.session.compaction.clone(),
+            provider_session_id: app.provider_session_id.clone(),
+            session_provider_session_id: app.session.provider_session_id.clone(),
+            visible_message_count,
+        }
+    }
+
+    /// Puts the chat back and says how many messages returned.
+    pub(super) fn restore(self, app: &mut App) -> usize {
+        let current_count = app.session.rewind_target_count();
+        app.session.replace_messages(self.messages);
+        app.session.compaction = self.compaction;
+        app.provider_session_id = self.provider_session_id;
+        app.session.provider_session_id = self.session_provider_session_id;
+        app.session.updated_at = chrono::Utc::now();
+        let provider_messages = app.session.messages_for_provider_uncached();
+        app.replace_provider_messages(provider_messages);
+        self.visible_message_count.saturating_sub(current_count)
+    }
+}
+
 impl App {
     pub(super) fn ensure_provider_messages_hydrated(&mut self) {
         if !self.is_remote || !self.messages.is_empty() || self.session.messages.is_empty() {

@@ -28,19 +28,22 @@ impl CompactionManager {
     /// the current one. Returns the name of the model that writes it.
     pub fn start_summary_by_earlier_model(&mut self, all_messages: &[Message]) -> Option<String> {
         let provider = Arc::clone(&self.earlier_model.as_ref()?.provider);
-        if self.pending_task.is_some() || self.context_usage_with(all_messages) < CRITICAL_THRESHOLD
-        {
+        if self.context_usage_with(all_messages) < CRITICAL_THRESHOLD {
             return None;
+        }
+        let name = provider.model();
+        // It was already writing one when the chat moved to the smaller model.
+        if self.pending_task.is_some() {
+            return Some(name);
         }
         let active = self.active_messages(all_messages);
         let recent = active.len().saturating_sub(RECENT_TURNS_TO_KEEP);
         let cutoff = safe_compaction_cutoff(active, recent);
-        let name = provider.model();
         (cutoff > 0 && self.start_summary(active, cutoff, provider, "model_switch", None))
             .then_some(name)
     }
 
-    /// The earlier model has written its summary, or could not.
+    /// The current model can take the chat, or the summary for it was written.
     pub fn forget_earlier_model(&mut self) {
         self.earlier_model = None;
     }

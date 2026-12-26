@@ -39,7 +39,12 @@ fn big() -> Arc<dyn Provider> {
 
 /// A chat of about 5,000 tokens, now on a model with this window.
 fn chat_on(window: usize) -> (CompactionManager, Vec<Message>) {
-    let messages: Vec<_> = (0..20).map(|_| Message::user(&"x".repeat(1_000))).collect();
+    chat_of(1_000, window)
+}
+
+/// 20 messages of this many characters each.
+fn chat_of(chars: usize, window: usize) -> (CompactionManager, Vec<Message>) {
+    let messages: Vec<_> = (0..20).map(|_| Message::user(&"x".repeat(chars))).collect();
     let mut manager = CompactionManager::new();
     manager.seed_restored_messages_with(&messages);
     manager.set_model("small", window);
@@ -113,4 +118,24 @@ async fn older_messages_are_dropped_if_the_bigger_model_cannot_write() {
     let event = manager.take_compaction_event().unwrap();
     assert_eq!(event.trigger, "hard_compact");
     assert!(manager.context_usage_with(&messages) < CRITICAL_THRESHOLD);
+}
+
+/// `/compact`, and then a smaller model before the summary is ready.
+#[tokio::test]
+async fn a_summary_that_the_bigger_model_already_writes_is_waited_for() {
+    let _lock = crate::storage::lock_test_env();
+    let (mut manager, messages) = chat_of(4_000, 100_000);
+    manager.force_compact_with(&messages, big()).unwrap();
+    manager.set_model("small", 16_000);
+    manager.remember_earlier_model(big());
+    let writer = manager.start_summary_by_earlier_model(&messages);
+    assert_eq!(writer.as_deref(), Some("big"));
+    finish(&mut manager, &messages).await;
+    let event = manager.take_compaction_event().unwrap();
+    assert_eq!(
+        (event.trigger.as_str(), event.messages_dropped),
+        ("manual", None)
+    );
+    let state = manager.persisted_state().unwrap();
+    assert_eq!(state.summary_text, "summary by big");
 }

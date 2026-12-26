@@ -17,7 +17,8 @@ pub const MIN_AUTO_COMPACT: usize = 50_000;
 const WORTH_COMPACTING: usize = 5_000;
 
 /// The chat goes on while the summary is written, and needs some room for that.
-const MAX_SHARE: f64 = 0.90;
+/// From 90% on, tools hold back their results.
+const MAX_SHARE: f64 = 0.85;
 
 /// The name a model's size is saved under. The same model can run on several
 /// accounts and routes. Its window does not depend on them.
@@ -71,7 +72,12 @@ pub fn price_step(model: &str, window: usize) -> Option<PriceStep> {
 }
 
 /// The size for a model when the user has not chosen one.
-pub fn automatic_size(cfg: &CompactionConfig, model: Option<&str>, budget: usize) -> usize {
+pub fn automatic_size(
+    cfg: &CompactionConfig,
+    model: Option<&str>,
+    window: usize,
+    budget: usize,
+) -> usize {
     let share = (budget as f64 * f64::from(cfg.reactive_threshold)) as usize;
     let size = match cfg.reactive_threshold_tokens {
         0 => share,
@@ -79,7 +85,7 @@ pub fn automatic_size(cfg: &CompactionConfig, model: Option<&str>, budget: usize
     };
     // Whoever changed the limit of all models has decided this already.
     let default = CompactionConfig::default().reactive_threshold_tokens;
-    match model.and_then(|model| price_step(model, budget)) {
+    match model.and_then(|model| price_step(model, window)) {
         Some(step) if cfg.reactive_threshold_tokens == default => size.min(step.compact_at),
         _ => size,
     }
@@ -91,8 +97,14 @@ fn chosen_size(cfg: &CompactionConfig, model: Option<&str>, budget: usize) -> Op
 }
 
 /// Tokens in the context at which a chat on this model is compacted by itself.
-pub fn auto_compact_at(cfg: &CompactionConfig, model: Option<&str>, budget: usize) -> usize {
-    chosen_size(cfg, model, budget).unwrap_or_else(|| automatic_size(cfg, model, budget))
+/// `window` is what the model takes, `budget` what the user allows of it.
+pub fn auto_compact_at(
+    cfg: &CompactionConfig,
+    model: Option<&str>,
+    window: usize,
+    budget: usize,
+) -> usize {
+    chosen_size(cfg, model, budget).unwrap_or_else(|| automatic_size(cfg, model, window, budget))
 }
 
 /// What the user asked for with `/autocompact <size>`.
@@ -204,7 +216,7 @@ impl CompactionManager {
         let (cfg, model) = (&self.compaction_config, self.model.as_deref());
         match self.mode {
             crate::config::CompactionMode::Reactive => {
-                auto_compact_at(cfg, model, self.token_budget)
+                auto_compact_at(cfg, model, self.model_token_budget, self.token_budget)
             }
             // They look ahead and usually start earlier. This is the latest.
             _ => chosen_size(cfg, model, self.token_budget)
@@ -218,27 +230,28 @@ impl CompactionManager {
         let model = self.model.as_deref();
         crate::context_usage::AutoCompact {
             at: self.auto_compact_at() as u64,
-            automatic: automatic_size(cfg, model, budget) as u64,
+            automatic: automatic_size(cfg, model, self.model_token_budget, budget) as u64,
             chosen: chosen_size(cfg, model, budget).is_some(),
             price_step: model
-                .and_then(|model| price_step(model, budget))
+                .and_then(|model| price_step(model, self.model_token_budget))
+                .filter(|step| step.above < budget)
                 .map(|step| step.above as u64),
             sizes: sizes_to_offer(budget)
                 .into_iter()
                 .map(|size| size as u64)
                 .collect(),
+            cap: self.context_cap_override,
         }
     }
 
-    /// Whether `/compact` gains anything. The last messages stay as they are, so
-    /// only the `older` ones count, not how full the context is.
-    pub(super) fn worth_compacting(&self, older: &[Message]) -> Result<(), String> {
-        let tokens = older.iter().map(message_char_count).sum::<usize>() / CHARS_PER_TOKEN;
+    /// Whether a compaction of the oldest `cutoff` active messages gains anything.
+    pub(super) fn worth_compacting(&self, active: &[Message], cutoff: usize) -> Result<(), String> {
+        let tokens = self.chars_to_free(active, cutoff) / CHARS_PER_TOKEN;
         if tokens >= WORTH_COMPACTING.min(self.token_budget / 10) {
             return Ok(());
         }
         Err(format!(
-            "There is nothing to gain yet. The last {RECENT_TURNS_TO_KEEP} messages always stay, and all older ones together are only {} tokens",
+            "There is nothing to gain yet. The last {RECENT_TURNS_TO_KEEP} messages always stay, and a summary of the older ones would free only {} tokens",
             crate::util::format_number(tokens)
         ))
     }

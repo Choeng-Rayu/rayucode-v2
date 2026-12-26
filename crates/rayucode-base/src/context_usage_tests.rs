@@ -244,17 +244,13 @@ fn the_report_says_what_to_do() {
         full.compactable
     );
     let tip = full.tip.clone().unwrap();
-    assert!(
-        tip.starts_with("Older messages take ") && tip.contains("/compact"),
-        "{tip}"
-    );
+    assert!(tip.starts_with("/compact would free about "), "{tip}");
 
     full.auto_compact = Some(AutoCompact {
         at: 105_000,
         automatic: 160_000,
         chosen: true,
-        price_step: None,
-        sizes: vec![],
+        ..Default::default()
     });
     let report = full.report();
     for line in [

@@ -26,6 +26,7 @@ use crate::tool::{Registry, ToolContext};
 use crate::tui::terminal_events::EventStream;
 use anyhow::Result;
 use auth::PendingLogin;
+use conversation_state::LocalRewindUndoSnapshot;
 use crossterm::event::{
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -194,14 +195,6 @@ struct PendingSplitPrompt {
 
 struct PendingLocalTransfer {
     receiver: mpsc::Receiver<anyhow::Result<PreparedTransferSession>>,
-}
-
-#[derive(Debug, Clone)]
-struct LocalRewindUndoSnapshot {
-    messages: Vec<StoredMessage>,
-    provider_session_id: Option<String>,
-    session_provider_session_id: Option<String>,
-    visible_message_count: usize,
 }
 
 #[derive(Debug, Clone)]

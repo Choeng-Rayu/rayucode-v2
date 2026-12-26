@@ -157,8 +157,8 @@ pub struct CompactionManager {
     /// Turn index (relative to uncompacted messages) where pending compaction will cut off
     pending_cutoff: usize,
 
-    /// Messages in the chat when the pending compaction was started.
-    pending_total: usize,
+    /// What `shortened_before` becomes when the pending compaction is used.
+    pending_shortened_before: usize,
 
     /// Long tool results in messages before this one are sent shortened. Set by
     /// a compaction, for the messages it kept.
@@ -246,7 +246,7 @@ impl CompactionManager {
             pending_task: None,
             pending_trigger: None,
             pending_cutoff: 0,
-            pending_total: 0,
+            pending_shortened_before: 0,
             shortened_before: 0,
             total_turns: 0,
             suppress_compaction_until_new_message: false,
@@ -939,6 +939,11 @@ impl CompactionManager {
             estimated_tokens,
             self.active_summary.is_some(),
         ));
+        // Otherwise a chat whose instructions and tools alone reach the limit
+        // would write a summary with every request.
+        if self.worth_compacting(active, cutoff).is_err() {
+            return;
+        }
         self.start_summary(active, cutoff, provider, self.mode_trigger_label(), None);
     }
 
@@ -1233,7 +1238,7 @@ impl CompactionManager {
         if cutoff == 0 {
             return Err("Cannot compact - would split tool call/result pairs".to_string());
         }
-        self.worth_compacting(&active[..cutoff])?;
+        self.worth_compacting(active, cutoff)?;
 
         if !self.start_summary(active, cutoff, provider, "manual", focus) {
             return Err("Rayu is restarting right now - try again in a moment".to_string());
@@ -1290,7 +1295,7 @@ impl CompactionManager {
                 }
 
                 let pre_tokens = self.shown_token_count_with(all_messages);
-                self.shortened_before = Self::shortened_before_for(self.pending_total);
+                self.shortened_before = self.pending_shortened_before.min(all_messages.len());
                 self.adopt_summary(
                     result.summary_text,
                     result.openai_encrypted_content,
@@ -1375,6 +1380,7 @@ impl CompactionManager {
     pub fn messages_for_api_with(&mut self, all_messages: &[Message]) -> Vec<Message> {
         self.check_and_apply_compaction_with(all_messages);
         self.discard_oversized_openai_native_compaction();
+        self.keep_new_messages_complete(all_messages.len());
 
         let active = self.active_messages(all_messages);
 
@@ -1600,7 +1606,7 @@ impl CompactionManager {
             &active[..cutoff],
         );
 
-        self.shortened_before = Self::shortened_before_for(all_messages.len());
+        self.shortened_before = Self::shortened_before_in(all_messages);
         self.adopt_summary(summary_text, None, cutoff, all_messages.len());
         self.recount_kept_chars(all_messages);
         let post_tokens = self.effective_token_count_with(all_messages) as u64;
@@ -1894,6 +1900,7 @@ pub use focus::standing_focus;
 #[path = "compaction_kept.rs"]
 mod kept;
 pub use kept::sent_char_count;
+pub(crate) use kept::shortened_before;
 
 #[path = "compaction_limits.rs"]
 mod limits;
@@ -1905,7 +1912,7 @@ pub use limits::{
 #[path = "compaction_pending.rs"]
 mod pending;
 use pending::CONVERSATION_CHANGED;
-pub use pending::{summarized_messages, summary_tokens};
+pub use pending::{incomplete_before, summarized_messages, summary_tokens};
 
 #[path = "compaction_switch.rs"]
 mod switch;

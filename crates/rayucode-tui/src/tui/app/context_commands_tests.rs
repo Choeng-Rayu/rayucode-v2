@@ -70,3 +70,17 @@ fn an_answer_of_the_engine_becomes_a_card() {
     let older = serde_json::json!({"token_breakdown": {"total_used": 1}});
     assert_eq!(card(&mut state, "context", &older), None);
 }
+
+#[test]
+fn an_older_engine_is_explained_instead_of_its_error() {
+    let mut app = crate::tui::app::tests::create_test_app();
+    let old = "This command accepts only status, show, or stats";
+    assert!(!explain_older_engine(&mut app, old), "nobody has asked");
+    app.remote_compaction.asked_for_context = true;
+    assert!(!explain_older_engine(&mut app, "Session is busy"));
+    app.remote_compaction.asked_for_context = true;
+    assert!(explain_older_engine(&mut app, old));
+    let shown: Vec<_> = app.display_messages().iter().map(|m| &m.content).collect();
+    assert!(shown[0].contains("rayu update"), "{shown:?}");
+    assert_eq!(shown.len(), 2, "and what the window itself knows");
+}

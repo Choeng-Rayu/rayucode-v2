@@ -15,6 +15,8 @@ pub(in crate::tui::app) struct RemoteCompaction {
     pub(in crate::tui::app) context_tokens: Option<u64>,
     /// The next answer is for `/context all`.
     pub(in crate::tui::app) show_all_of_context: bool,
+    /// The engine was asked about the context and has not answered yet.
+    pub(in crate::tui::app) asked_for_context: bool,
 }
 
 impl RemoteCompaction {

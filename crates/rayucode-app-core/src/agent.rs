@@ -101,6 +101,7 @@ pub struct TokenUsage {
 #[derive(Debug, Clone)]
 struct RewindUndoSnapshot {
     messages: Vec<StoredMessage>,
+    compaction: Option<crate::session::StoredCompactionState>,
     provider_session_id: Option<String>,
     session_provider_session_id: Option<String>,
     visible_message_count: usize,
@@ -578,7 +579,7 @@ impl Agent {
         agent
     }
 
-    fn seed_compaction_from_session(&mut self) {
+    pub(super) fn seed_compaction_from_session(&mut self) {
         logging::info(&format!(
             "seed_compaction_from_session: session has {} messages",
             self.session.messages.len()

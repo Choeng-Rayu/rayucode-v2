@@ -181,7 +181,7 @@ fn project_init_v1_23_capability_and_mixed_version_compat() {
 
 #[test]
 fn context_usage_v1_25_wire_shape() {
-    assert!(API_VERSION_MINOR >= 25);
+    const { assert!(API_VERSION_MINOR >= 25) };
     assert_eq!(CONTEXT_USAGE_CAPABILITY, "context_usage_v1");
     assert_eq!(
         "autocompact".parse::<RuntimeCommand>().unwrap(),

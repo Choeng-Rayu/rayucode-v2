@@ -707,7 +707,7 @@ fn extract_exposures_from_session(
     let cutoff = session
         .compaction
         .as_ref()
-        .map(|state| crate::compaction::summarized_messages(state).min(total_messages));
+        .map(|state| crate::compaction::incomplete_before(state).min(total_messages));
     let generation = session
         .compaction
         .as_ref()

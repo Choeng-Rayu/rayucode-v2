@@ -1009,43 +1009,24 @@ impl App {
         }
 
         if prefix.starts_with("/context ") {
-            let suggestions = vec![
-                (
-                    "/context all".into(),
-                    "Every file, tool and skill in the context",
-                ),
-                (
-                    "/context debug".into(),
-                    "The state of this window, for support",
-                ),
-            ];
-            return self.rank_suggestions(input, suggestions);
+            let suggestions = [
+                ("all", "Every file, tool and skill in the context"),
+                ("summary", "What the AI still knows after a compaction"),
+                ("debug", "The state of this window, for support"),
+            ]
+            .map(|(what, help)| (format!("/context {what}"), help));
+            return self.rank_suggestions(input, suggestions.into());
         }
 
         if prefix.starts_with("/autocompact ") {
-            let limit = self.context_limit;
-            let sizes = [
-                (0, "auto", "The automatic size for this model"),
-                (
-                    111_000,
-                    "100k",
-                    "Early: cheaper, but less stays word for word",
-                ),
-                (222_000, "200k", "Compact at 200,000 tokens"),
-                (333_000, "300k", "Compact at 300,000 tokens"),
-                (555_000, "500k", "Compact at 500,000 tokens"),
-                (
-                    888_000,
-                    "800k",
-                    "Late: more stays word for word, but costs more",
-                ),
-            ];
-            let suggestions = sizes
+            let automatic = ("/autocompact auto".into(), "The automatic size");
+            let sizes = crate::compaction::sizes_to_offer(self.context_limit as usize)
                 .into_iter()
-                .filter(|(needed, ..)| *needed <= limit)
-                .map(|(_, size, what)| (format!("/autocompact {size}"), what))
-                .collect();
-            return self.rank_suggestions(input, suggestions);
+                .map(|size| {
+                    let size = crate::context_usage::short_tokens(size as u64);
+                    (format!("/autocompact {size}"), "Compact at this size")
+                });
+            return self.rank_suggestions(input, std::iter::once(automatic).chain(sizes).collect());
         }
 
         if prefix.starts_with("/compact ") {

@@ -57,7 +57,9 @@ fn sample() -> ContextUsage {
             part(PartId::InstructionFiles, 4_600, &[("RAYU.md", 4_600)]),
         ],
         compactable: 112_000,
-        tip: Some("Older messages take 112k. /compact turns them into a short summary.".into()),
+        tip: Some(
+            "/compact would free about 112k. It turns older messages into a short summary.".into(),
+        ),
     }
 }
 
@@ -110,7 +112,7 @@ fn a_wide_card_has_a_map_next_to_the_list() {
         "◆ Auto-compact at 400k 40.0%",
         "Messages bash results 71.2k · AI answers 19.6k · Your messages 5.5k",
         "MCP tools github 12.4k",
-        "Tip Older messages take 112k. /compact turns them into a short summary.",
+        "Tip /compact would free about 112k. It turns older messages into a short summary.",
         "/context all · /compact",
     ] {
         assert!(all.contains(expected), "{expected:?} in\n{all}");
