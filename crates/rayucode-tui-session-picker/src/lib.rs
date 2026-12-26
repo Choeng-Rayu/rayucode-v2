@@ -166,6 +166,14 @@ pub struct SessionInfo {
     pub external_path: Option<String>,
 }
 
+impl SessionInfo {
+    /// Whether another chat spawned an agent into this one. The engine marks
+    /// such chats as debug sessions. A fork has a parent too, but no mark.
+    pub fn is_subagent(&self) -> bool {
+        self.is_debug && self.parent_id.is_some()
+    }
+}
+
 /// A group of sessions under a server.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

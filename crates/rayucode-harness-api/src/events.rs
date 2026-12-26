@@ -735,8 +735,9 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
     /// Last persisted swarm lifecycle status (for example `running`, `ready`,
-    /// `completed`, or `failed`). Independent of this connection's `status`.
-    /// Clients should tolerate new status strings and missing snapshots.
+    /// `completed`, or `failed`). When the swarm is gone, how the agent's own
+    /// chat ended (`closed`, `crashed`). Independent of this connection's
+    /// `status`. Clients should tolerate new status strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

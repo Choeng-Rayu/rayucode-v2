@@ -244,7 +244,7 @@ impl SessionPicker {
             .copied()
             .filter(|session_ref| {
                 self.session_by_ref(*session_ref).is_some_and(|session| {
-                    (show_test || !session.is_debug)
+                    self.has_own_row(session, show_test)
                         && self.session_matches_filter_mode(session, filter_mode)
                         && self.source_filter.matches(session.source)
                 })
@@ -272,6 +272,11 @@ impl SessionPicker {
                         self.transcript_search.rank(&session.id),
                     )
                 }))
+            });
+            // People look for their own chats first.
+            filtered.sort_by_key(|session_ref| {
+                self.session_by_ref(*session_ref)
+                    .is_some_and(SessionInfo::is_subagent)
             });
         }
         if filter_mode != SessionFilterMode::Active && self.search_query.trim().is_empty() {
@@ -308,7 +313,8 @@ impl SessionPicker {
         refs.iter()
             .filter_map(|session_ref| self.session_by_ref(*session_ref))
             .filter(|session| {
-                session.is_debug && self.session_matches_filter_mode(session, filter_mode)
+                self.is_hidden_debug_chat(session)
+                    && self.session_matches_filter_mode(session, filter_mode)
             })
             .count()
     }
@@ -401,6 +407,7 @@ impl SessionPicker {
     }
 
     fn rebuild_items_inner(&mut self) {
+        self.collect_subagents();
         let current_selected_id = self.selected_session().map(|session| session.id.clone());
         let show_test = self.show_test_sessions;
         let filter_mode = self.filter_mode;

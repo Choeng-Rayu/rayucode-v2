@@ -518,6 +518,7 @@ export class RayucodeClient extends EventEmitter {
   async listSessions(
     options: {
       includeArchived?: boolean;
+      /** Newest chats. Swarm agents (`parent_session_id`) come on top, up to the same number. */
       limit?: number;
       includeExternal?: boolean;
       sources?: string[];

@@ -105,7 +105,7 @@ impl SessionPicker {
             let Some(session) = self.session_by_ref(session_ref) else {
                 continue;
             };
-            if !self.show_test_sessions && session.is_debug {
+            if !self.has_own_row(session, self.show_test_sessions) {
                 continue;
             }
             for (group, count) in &mut counts {

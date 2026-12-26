@@ -68,6 +68,9 @@ pub enum ApiRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_archived: bool,
         /// Return at most this many most-recently modified persisted sessions.
+        /// Saved and connected ones are always included. Swarm agents (those
+        /// with a `parent_session_id`) come on top, up to the same number, so
+        /// that a burst of agents cannot push the user's own chats out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         /// Include external coding-agent sessions discovered on disk.

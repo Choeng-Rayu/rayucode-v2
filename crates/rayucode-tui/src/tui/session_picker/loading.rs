@@ -989,7 +989,7 @@ fn extract_block_text_from_value(value: &serde_json::Value) -> String {
     extract(value, " ").unwrap_or_default()
 }
 
-fn truncate_title_text(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_title_text(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return "Untitled".to_string();
@@ -1831,12 +1831,8 @@ fn parse_rayu_session_info(
         session.model.as_deref(),
     );
 
-    let title = session
-        .custom_title
-        .or_else(|| {
-            crate::todo::load_session_title(stem).map(|title| truncate_title_text(&title, 72))
-        })
-        .or(session.title)
+    let is_agent = session.is_debug && session.parent_id.is_some();
+    let title = super::subagents::saved_title(stem, is_agent, session.custom_title, session.title)
         .unwrap_or_else(|| short_name.clone());
     let search_index = build_search_index_from_summary(
         stem,

@@ -683,3 +683,31 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
     }
     crate::config::Config::invalidate_cache();
 }
+
+/// A worker takes the name of its latest task. A chat that a person started
+/// or forked keeps its title, also when it gets a task from a swarm.
+#[tokio::test]
+async fn only_spawned_chats_are_named_after_their_task() {
+    let _env = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> =
+        Arc::new(RoutingProvider(std::sync::Mutex::new("model".into())));
+    for (parent, is_debug, title) in [
+        (Some("main"), true, "Write the docs"),
+        (Some("main"), false, "Old title"),
+        (None, true, "Old title"),
+        (None, false, "Old title"),
+    ] {
+        let mut session = crate::session::Session::create_with_id(
+            "session_owl_1".into(),
+            parent.map(str::to_string),
+            Some("Old title".into()),
+        );
+        session.set_debug(is_debug);
+        let registry = crate::tool::Registry::new(Arc::clone(&provider)).await;
+        let mut agent = Agent::new_with_session(Arc::clone(&provider), registry, session, None);
+        agent.name_worker_chat("\n## Write the docs:\nAll of them.");
+        assert_eq!(agent.session_display_title_or_name(), title);
+        agent.name_worker_chat("  ");
+        assert_eq!(agent.session_display_title_or_name(), title);
+    }
+}
