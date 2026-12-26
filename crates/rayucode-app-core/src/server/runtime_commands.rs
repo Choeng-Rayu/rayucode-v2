@@ -270,9 +270,8 @@ pub(super) async fn execute_for_product(
             };
             return Ok((data, report));
         }
-        RuntimeCommand::Context => {
-            status_only(args)?;
-            agent.runtime_context_snapshot().await
+        RuntimeCommand::Context | RuntimeCommand::Autocompact => {
+            return super::runtime_context::execute_with(agent, command, args).await;
         }
         RuntimeCommand::Init => {
             let opts = crate::project_init::parse_init_args(args)?;

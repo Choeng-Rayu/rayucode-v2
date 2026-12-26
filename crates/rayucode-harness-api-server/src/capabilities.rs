@@ -26,9 +26,9 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         // Core Harness API request-dispatched commands
         CommandDescriptor {
             name: "compact".into(),
-            description: "Summarize earlier conversation history to free context space".into(),
+            description: "Summarize the earlier conversation to free up context".into(),
             category: CommandCategory::Session,
-            arg_hint: None,
+            arg_hint: Some("[what the summary has to keep]".into()),
             requires_session: true,
             dispatch: CommandDispatch::ApiRequest {
                 req: "compact".into(),
@@ -147,12 +147,22 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "context".into(),
-            description: "Inspect token budget and context window breakdown".into(),
+            description: "Show what fills the context".into(),
             category: CommandCategory::Session,
             arg_hint: None,
             requires_session: true,
             dispatch: CommandDispatch::RuntimeCommand {
                 command: "context".into(),
+            },
+        },
+        CommandDescriptor {
+            name: "autocompact".into(),
+            description: "Choose when chats on this model are compacted by themselves".into(),
+            category: CommandCategory::Session,
+            arg_hint: Some("[auto|300k|50%]".into()),
+            requires_session: true,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "autocompact".into(),
             },
         },
         CommandDescriptor {

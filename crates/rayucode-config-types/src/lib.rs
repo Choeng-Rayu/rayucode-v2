@@ -338,15 +338,14 @@ pub struct CompactionConfig {
     /// [semantic] Number of recent turns to look at for building the "current goal" embedding
     pub goal_window_turns: usize,
 
-    /// Hard cap on the token budget compaction measures against, regardless of
-    /// the model's advertised context window. 0 = no cap (use the model window).
-    ///
-    /// Every turn re-sends the whole transcript, so on a 1M-window model the
-    /// default 80%-of-window trigger lets a session reach ~800k tokens per
-    /// request before anything folds. Set this to e.g. 200000 to compact earlier
-    /// on large-window providers. This bounds the compaction trigger budget,
-    /// not the final request size when recent messages cannot be compacted.
+    /// Hard cap on the token budget compaction measures against, whatever window
+    /// the model advertises. 0 = no cap. It bounds the trigger, not the size of
+    /// a request whose recent messages cannot be compacted.
     pub max_context_tokens: usize,
+
+    /// Auto-compact size in tokens for each model. Saved by `/autocompact`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, usize>,
 }
 
 impl Default for CompactionConfig {
@@ -366,6 +365,7 @@ impl Default for CompactionConfig {
             relevance_keep_threshold: 0.65,
             goal_window_turns: 5,
             max_context_tokens: 0,
+            models: Default::default(),
         }
     }
 }

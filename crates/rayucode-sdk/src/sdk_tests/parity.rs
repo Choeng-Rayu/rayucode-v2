@@ -82,6 +82,9 @@ const CAPABILITIES: &[Capability] = &[
     cap("submit_tool_result", "submitToolResult"),
     cap("set_reasoning_effort", "setReasoningEffort"),
     cap("compact", "compact"),
+    cap("compact_keeping", "compact"),
+    cap("context_usage", "contextUsage"),
+    cap("auto_compact", "autoCompact"),
     cap("rename_session", "renameSession"),
     cap("set_session_env", "setSessionEnv"),
     cap("set_session_saved", "setSessionSaved"),
@@ -257,7 +260,7 @@ const TS_ONLY: &[(&str, &str)] = &[
 
 fn rust_client_source() -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    ["client.rs", "structured.rs"]
+    ["client.rs", "client/context.rs", "structured.rs"]
         .into_iter()
         .map(|file| {
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|error| {

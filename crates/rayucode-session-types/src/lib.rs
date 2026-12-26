@@ -372,7 +372,7 @@ impl StoredTokenUsage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredCompactionState {
     pub summary_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +380,8 @@ pub struct StoredCompactionState {
     pub covers_up_to_turn: usize,
     pub original_turn_count: usize,
     pub compacted_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortened_before: Option<usize>, // Long tool results before this message are sent short.
 }
 
 impl StoredMessage {

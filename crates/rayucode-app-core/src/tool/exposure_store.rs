@@ -707,7 +707,7 @@ fn extract_exposures_from_session(
     let cutoff = session
         .compaction
         .as_ref()
-        .map(|state| crate::compaction::summarized_messages(state).min(total_messages));
+        .map(|state| crate::compaction::incomplete_before(state).min(total_messages));
     let generation = session
         .compaction
         .as_ref()
@@ -832,10 +832,10 @@ mod tests {
         }
         session.compaction = Some(crate::session::StoredCompactionState {
             summary_text: "two batches: 5 and 3 messages".into(),
-            openai_encrypted_content: None,
             covers_up_to_turn: 3,
             original_turn_count: 3,
             compacted_count: 8,
+            ..Default::default()
         });
         let (_, total, cutoff, generation) = extract_exposures_from_session(&session, None);
         assert_eq!((total, cutoff, generation), (10, Some(8), 8));

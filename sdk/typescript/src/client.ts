@@ -29,6 +29,7 @@ import {
   type ApiRequest,
   type CapabilitiesPayload,
   type ConfigStatePayload,
+  type ContextUsage,
   type ExternalProjectInfo,
   type FileChangeActionKind,
   type FileChangeActionResponse,
@@ -1273,10 +1274,32 @@ export class RayucodeClient extends EventEmitter {
    * interrupting a turn, so this resolving means the request was accepted. Read
    * the history afterwards to see the result. A refusal (nothing to compact, a
    * turn in flight) rejects with `invalid_request` and the reason.
+   *
+   * `instructions` say what the summary has to keep. Engines without
+   * `CONTEXT_USAGE_CAPABILITY` ignore them.
    */
-  async compact(sessionId: string): Promise<string> {
-    const frame = await this.expectReply({ req: "compact", session_id: sessionId }, "compacted");
+  async compact(sessionId: string, instructions?: string): Promise<string> {
+    const frame = await this.expectReply(
+      { req: "compact", session_id: sessionId, ...(instructions ? { instructions } : {}) },
+      "compacted",
+    );
     return frame.message;
+  }
+
+  /** What fills the context of a chat. Needs `CONTEXT_USAGE_CAPABILITY`. */
+  async contextUsage(sessionId: string): Promise<ContextUsage> {
+    const { data } = await this.runtimeCommand(sessionId, "context", ["usage"]);
+    return (data as { context_usage: ContextUsage }).context_usage;
+  }
+
+  /**
+   * The size at which chats on the current model are compacted by themselves.
+   * With `size`, choose another one first: tokens, or `"auto"`.
+   */
+  async autoCompact(sessionId: string, size?: number | "auto"): Promise<ContextUsage> {
+    const args = size === undefined ? [] : [String(size)];
+    const { data } = await this.runtimeCommand(sessionId, "autocompact", args);
+    return (data as { context_usage: ContextUsage }).context_usage;
   }
 
   /** Set a session's title. Omit `title` to restore the generated one. */

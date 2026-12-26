@@ -114,6 +114,19 @@ impl DisplayMessage {
         }
     }
 
+    /// Create a display-only card of what fills the context (`/context`). The
+    /// content is JSON. It is not part of provider/model context.
+    pub fn context(content: impl Into<String>) -> Self {
+        Self {
+            role: "context".to_string(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            duration_secs: None,
+            title: Some("Context".to_string()),
+            tool_data: None,
+        }
+    }
+
     /// Create a display-only overnight progress card. This is shown in the
     /// transcript UI but is not part of provider/model context.
     pub fn overnight(content: impl Into<String>) -> Self {

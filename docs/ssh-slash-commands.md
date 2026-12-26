@@ -89,6 +89,7 @@ A blocked command must not silently execute against the laptop.
 | `/poke`, `/improve`, `/refactor` | Runtime | Persisted daemon-owned follow-up policy and workflow state. Status/stop controls do not require waiting for an active turn to complete. |
 | `/plan` | Prompt | Plan instruction sent to the VM. Can interrupt an active turn. |
 | `/compact` | Wire | Compaction and session compaction-mode changes happen on the daemon. |
+| `/autocompact` | Runtime | The limit is saved on the computer that runs the daemon. |
 | `/fix` | Runtime | Recover the attached daemon session using host conversation state. |
 | `/voice`, `/dictate`, `/dictation` | Client input | Capture the displaying client microphone using its configured transcription service/command, then submit text through the remote input path. Requires client microphone setup. |
 | `/memory` | Wire | Session feature toggle goes to the daemon. |

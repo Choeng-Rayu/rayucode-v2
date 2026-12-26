@@ -1,5 +1,6 @@
 //! Session-addressed provider context measurements for read-only resume previews.
 //! No credentials, cumulative token counts, or process-global account state.
+use crate::context_usage::ContextSize;
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,7 @@ pub fn save_context(
     credential: Option<rayucode_provider_core::ResolvedCredential>,
     account_label: Option<String>,
 ) {
+    crate::context_usage::note_measured(&session.id, context_tokens);
     let account_usage = if matches!(
         credential,
         Some(rayucode_provider_core::ResolvedCredential::Oauth)
@@ -129,13 +131,16 @@ pub fn load_context(session: &Session) -> Option<SessionTelemetry> {
 
 /// Context size of the last request that is still part of this chat, also after
 /// `/rewind` and on another model, or what a compaction since then left over.
-fn context_tokens(session: &Session) -> Option<u64> {
+pub fn context_size(session: &Session) -> Option<ContextSize> {
     let latest = read_context(&session.id)?;
     if latest.compaction != session.compaction {
         return None;
     }
     if latest.estimated {
-        return Some(latest.context_tokens);
+        return Some(ContextSize {
+            tokens: latest.context_tokens,
+            measured: false,
+        });
     }
     session
         .messages
@@ -144,12 +149,16 @@ fn context_tokens(session: &Session) -> Option<u64> {
         .find_map(|message| message.token_usage.as_ref()?.prompt_tokens)
         // A bigger one was sent before the last compaction.
         .filter(|tokens| *tokens <= latest.context_tokens)
+        .map(|tokens| ContextSize {
+            tokens,
+            measured: true,
+        })
 }
 
 /// What this chat has used so far, and how full its context is.
 pub fn usage_totals(session: &Session) -> rayucode_protocol::TokenUsageTotals {
     rayucode_protocol::TokenUsageTotals {
-        context_tokens: context_tokens(session),
+        context_tokens: context_size(session).map(|size| size.tokens),
         ..session.token_usage_totals()
     }
 }
@@ -229,10 +238,10 @@ mod tests {
 
         session.compaction = Some(rayucode_session_types::StoredCompactionState {
             summary_text: "so far".into(),
-            openai_encrypted_content: None,
             covers_up_to_turn: 1,
             original_turn_count: 1,
             compacted_count: 1,
+            ..Default::default()
         });
         assert_eq!(usage_totals(&session).context_tokens, None);
         save_compacted(&session, 15_000);

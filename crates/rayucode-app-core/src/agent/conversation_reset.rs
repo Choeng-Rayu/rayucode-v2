@@ -68,11 +68,13 @@ impl Agent {
         let removed = message_count - message_index;
         self.rewind_undo_snapshot = Some(RewindUndoSnapshot {
             messages: self.session.messages.clone(),
+            compaction: self.session.compaction.clone(),
             provider_session_id: self.provider_session_id.clone(),
             session_provider_session_id: self.session.provider_session_id.clone(),
             visible_message_count: message_count,
         });
         self.session.truncate_messages(stored_len);
+        self.follow_changed_messages();
         self.session.updated_at = chrono::Utc::now();
         self.provider_session_id = None;
         self.session.provider_session_id = None;
@@ -86,6 +88,15 @@ impl Agent {
         Ok(removed)
     }
 
+    /// Messages were dropped or came back. A summary that is being written now
+    /// covers the wrong ones, and the one the AI works from can be another.
+    fn follow_changed_messages(&mut self) {
+        if let Ok(mut manager) = self.registry.compaction().try_write() {
+            manager.abandon_pending();
+        }
+        self.seed_compaction_from_session();
+    }
+
     pub fn undo_rewind(&mut self) -> Result<usize, String> {
         let Some(snapshot) = self.rewind_undo_snapshot.take() else {
             return Err("No rewind to undo.".to_string());
@@ -94,6 +105,8 @@ impl Agent {
         let current_count = self.session.rewind_target_count();
         let restored = snapshot.visible_message_count.saturating_sub(current_count);
         self.session.replace_messages(snapshot.messages);
+        self.session.compaction = snapshot.compaction;
+        self.follow_changed_messages();
         self.provider_session_id = snapshot.provider_session_id;
         self.session.provider_session_id = snapshot.session_provider_session_id;
         self.session.updated_at = chrono::Utc::now();
@@ -107,3 +120,7 @@ impl Agent {
         Ok(restored)
     }
 }
+
+#[cfg(test)]
+#[path = "conversation_reset_tests.rs"]
+mod tests;

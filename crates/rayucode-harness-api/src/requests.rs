@@ -383,7 +383,14 @@ pub enum ApiRequest {
     ///
     /// Without this a long-lived client eventually hits the context limit and
     /// has no recourse but to clear the conversation and lose everything.
-    Compact { session_id: String },
+    ///
+    /// `instructions` say what the summary has to keep (v1.25). Older engines
+    /// ignore them.
+    Compact {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
 
     /// Set a session's title, or clear it to restore the generated one.
     RenameSession {

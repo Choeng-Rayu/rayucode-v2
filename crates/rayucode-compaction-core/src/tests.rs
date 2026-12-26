@@ -652,3 +652,12 @@ fn build_compaction_prompt_bounds_conversation_even_when_max_prompt_chars_is_tin
     );
     assert!(prompt.contains("truncated to fit context window"));
 }
+
+#[test]
+fn thoughts_that_are_never_sent_again_take_no_room() {
+    let text = "word".repeat(100);
+    let trace = ContentBlock::ReasoningTrace { text: text.clone() };
+    let sent = ContentBlock::Reasoning { text: text.clone() };
+    assert_eq!(content_char_count(&[trace]), 0);
+    assert_eq!(content_char_count(&[sent]), text.len());
+}

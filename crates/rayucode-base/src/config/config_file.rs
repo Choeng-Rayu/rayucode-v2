@@ -133,6 +133,19 @@ impl Config {
         super::invalidate_config_cache();
     }
 
+    /// Persist the size at which chats on `model` are compacted by themselves.
+    /// `None` goes back to the automatic size.
+    pub fn set_model_auto_compact(model: &str, tokens: Option<usize>) -> anyhow::Result<()> {
+        let key = crate::compaction::model_key(model);
+        anyhow::ensure!(!key.is_empty(), "No model is selected");
+        let mut cfg = Self::load_for_update()?;
+        match tokens {
+            Some(tokens) => cfg.compaction.models.insert(key, tokens),
+            None => cfg.compaction.models.remove(&key),
+        };
+        cfg.save()
+    }
+
     /// Persist a worker-model default (`/agents global`). None clears it.
     pub fn set_agent_model_default(target: &str, model: Option<&str>) -> anyhow::Result<()> {
         let value = model

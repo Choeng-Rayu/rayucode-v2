@@ -72,6 +72,8 @@ impl Agent {
         self.last_turn_rayu_credits = None;
 
         'turn_loop: loop {
+            self.summarize_with_earlier_model(|event| drop(event_tx.send(event)))
+                .await;
             // Never open a new provider request after a cancel. Several paths
             // `continue` this loop (compaction retry, incomplete/stranded
             // continuation, empty-response recovery, soft-interrupt injection),

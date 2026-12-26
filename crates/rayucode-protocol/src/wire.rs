@@ -446,14 +446,9 @@ pub enum Request {
 
     /// Set the active model by name.
     ///
-    /// A legacy/desktop compatibility shape (`{"type":"set_route","model":...}`)
-    /// is also accepted, but it is normalized into this variant inside
-    /// [`crate::decode_request`] rather than via a serde `alias`. A serde alias
-    /// would make this variant *also* answer to the `set_route` tag, and serde's
-    /// internally-tagged enums pick the first matching variant by tag (not by
-    /// fields), so it would shadow the structured [`Request::SetRoute`] variant
-    /// below and make every structured route switch fail with
-    /// `missing field \`model\``.
+    /// The older shape `{"type":"set_route","model":...}` is normalized into this
+    /// variant by [`crate::decode_request`]. A serde `alias` would shadow
+    /// [`Request::SetRoute`], because serde picks the first variant by its tag.
     #[serde(rename = "set_model")]
     SetModel { id: u64, model: String },
 
@@ -614,7 +609,12 @@ pub enum Request {
 
     /// Trigger manual context compaction
     #[serde(rename = "compact")]
-    Compact { id: u64 },
+    Compact {
+        id: u64,
+        /// What the user wants the summary to keep.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
 
     /// Trigger immediate memory extraction for the current session
     #[serde(rename = "trigger_memory_extraction")]

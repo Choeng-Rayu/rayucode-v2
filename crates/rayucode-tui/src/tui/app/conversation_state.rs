@@ -3,6 +3,45 @@ use super::*;
 #[path = "compaction_notice.rs"]
 mod compaction_notice;
 pub(super) use compaction_notice::RemoteCompaction;
+#[path = "context_commands.rs"]
+pub(super) mod context_commands;
+#[path = "session_state_report.rs"]
+mod session_state_report;
+
+/// What `/rewind undo` brings back, in a window that runs without the engine.
+#[derive(Debug, Clone)]
+pub(super) struct LocalRewindUndoSnapshot {
+    messages: Vec<StoredMessage>,
+    compaction: Option<crate::session::StoredCompactionState>,
+    provider_session_id: Option<String>,
+    session_provider_session_id: Option<String>,
+    visible_message_count: usize,
+}
+
+impl LocalRewindUndoSnapshot {
+    pub(super) fn of(app: &App, visible_message_count: usize) -> Self {
+        Self {
+            messages: app.session.messages.clone(),
+            compaction: app.session.compaction.clone(),
+            provider_session_id: app.provider_session_id.clone(),
+            session_provider_session_id: app.session.provider_session_id.clone(),
+            visible_message_count,
+        }
+    }
+
+    /// Puts the chat back and says how many messages returned.
+    pub(super) fn restore(self, app: &mut App) -> usize {
+        let current_count = app.session.rewind_target_count();
+        app.session.replace_messages(self.messages);
+        app.session.compaction = self.compaction;
+        app.provider_session_id = self.provider_session_id;
+        app.session.provider_session_id = self.session_provider_session_id;
+        app.session.updated_at = chrono::Utc::now();
+        let provider_messages = app.session.messages_for_provider_uncached();
+        app.replace_provider_messages(provider_messages);
+        self.visible_message_count.saturating_sub(current_count)
+    }
+}
 
 impl App {
     pub(super) fn ensure_provider_messages_hydrated(&mut self) {
@@ -35,9 +74,10 @@ impl App {
             "manual" => "manual",
             "proactive" => "proactive",
             "semantic" => "semantic",
-            "reactive" => "reactive",
+            "reactive" => "automatic",
             "auto_recovery" => "automatic recovery",
             "hard_compact" => "emergency",
+            "model_switch" => "for the smaller model",
             _ => "automatic",
         }
     }
@@ -70,74 +110,31 @@ impl App {
         format!("Compacting context [{}] {:.0}s", bar, elapsed.as_secs_f32())
     }
 
+    /// One line, also in a narrow window.
     pub(super) fn format_compaction_complete_message(
         event: &crate::compaction::CompactionEvent,
-        context_limit: u64,
     ) -> String {
-        if event.trigger == "hard_compact" {
-            return Self::format_emergency_compaction_message(event, context_limit);
-        }
-
-        let strategy = Self::format_compaction_strategy_label(&event.trigger);
-        Self::format_compaction_usage_message(event, context_limit, strategy)
-    }
-
-    pub(super) fn format_emergency_compaction_message(
-        event: &crate::compaction::CompactionEvent,
-        context_limit: u64,
-    ) -> String {
-        Self::format_compaction_usage_message(event, context_limit, "emergency")
-    }
-
-    fn format_compaction_usage_message(
-        event: &crate::compaction::CompactionEvent,
-        context_limit: u64,
-        strategy: &str,
-    ) -> String {
-        let usage = |tokens: u64| {
-            if context_limit > 0 {
-                format!(
-                    "~{} tokens ({:.1}%)",
-                    Self::format_compaction_number(tokens),
-                    tokens as f64 / context_limit as f64 * 100.0,
-                )
-            } else {
-                format!("~{} tokens", Self::format_compaction_number(tokens))
-            }
+        let strategy = match event.messages_dropped {
+            Some(_) => "emergency",
+            None => Self::format_compaction_strategy_label(&event.trigger),
         };
+        let size = crate::context_usage::short_tokens;
         // Show whatever is known. Never print "unavailable": a missing side is
         // simply omitted, and with no counts at all the message count is used.
-        match (event.pre_tokens, event.post_tokens) {
-            (Some(pre), Some(post)) => {
-                format!(
-                    "📦 Compacted ({strategy}): {} → {}",
-                    usage(pre),
-                    usage(post)
-                )
-            }
-            (Some(pre), None) => format!("📦 Compacted ({strategy}): from {}", usage(pre)),
-            (None, Some(post)) => format!("📦 Compacted ({strategy}): now {}", usage(post)),
+        let change = match (event.pre_tokens, event.post_tokens) {
+            (Some(pre), Some(post)) => format!(": {} → ~{} tokens", size(pre), size(post)),
+            (Some(pre), None) => format!(": from {} tokens", size(pre)),
+            (None, Some(post)) => format!(": now ~{} tokens", size(post)),
             (None, None) => match event.messages_compacted.filter(|count| *count > 0) {
+                Some(1) => ": 1 older message summarized".to_string(),
                 Some(count) => format!(
-                    "📦 Compacted ({strategy}): {} older message{} summarized",
-                    Self::format_compaction_number(count as u64),
-                    if count == 1 { "" } else { "s" },
+                    ": {} older messages summarized",
+                    crate::util::format_number(count)
                 ),
-                None => format!("📦 Compacted ({strategy})"),
+                None => String::new(),
             },
-        }
-    }
-
-    pub(super) fn format_compaction_number(value: u64) -> String {
-        let digits = value.to_string();
-        let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-        for (idx, ch) in digits.chars().rev().enumerate() {
-            if idx > 0 && idx % 3 == 0 {
-                formatted.push(',');
-            }
-            formatted.push(ch);
-        }
-        formatted.chars().rev().collect()
+        };
+        format!("📦 Compacted ({strategy}){change} · /context summary to read it")
     }
 
     pub(super) fn add_provider_message(&mut self, message: Message) {
@@ -244,6 +241,7 @@ impl App {
             covers_up_to_turn: compacted_count,
             original_turn_count: compacted_count,
             compacted_count,
+            shortened_before: None,
         };
 
         self.session.compaction = Some(state.clone());
@@ -335,13 +333,11 @@ impl App {
                 self.session.id, err
             ));
         }
-        let message = if event.messages_dropped.is_some() {
-            self.set_status_notice("Emergency compaction");
-            Self::format_emergency_compaction_message(&event, self.context_limit)
-        } else {
-            self.set_status_notice("Context compacted");
-            Self::format_compaction_complete_message(&event, self.context_limit)
-        };
+        self.set_status_notice(match event.messages_dropped {
+            Some(_) => "Emergency compaction",
+            None => "Context compacted",
+        });
+        let message = Self::format_compaction_complete_message(&event);
         self.push_display_message(DisplayMessage::system(message));
     }
 
@@ -1060,60 +1056,48 @@ mod tests {
         let mut event = crate::compaction::CompactionEvent {
             trigger: "reactive".to_string(),
             pre_tokens: Some(180_000),
-            post_tokens: Some(40_000),
-            tokens_saved: Some(140_000),
+            post_tokens: Some(40_200),
+            tokens_saved: Some(139_800),
             duration_ms: Some(1500),
             messages_dropped: None,
             messages_compacted: Some(100),
             summary_chars: Some(500),
             active_messages: Some(10),
         };
-        for method in ["reactive", "proactive", "semantic", "manual", "automatic"] {
-            event.trigger = method.to_string();
+        for (trigger, method) in [
+            ("reactive", "automatic"),
+            ("proactive", "proactive"),
+            ("semantic", "semantic"),
+            ("manual", "manual"),
+            ("model_switch", "for the smaller model"),
+        ] {
+            event.trigger = trigger.to_string();
             assert_eq!(
-                App::format_compaction_complete_message(&event, 200_000),
+                App::format_compaction_complete_message(&event),
                 format!(
-                    "📦 Compacted ({method}): ~180,000 tokens (90.0%) → ~40,000 tokens (20.0%)"
+                    "📦 Compacted ({method}): 180k → ~40.2k tokens · /context summary to read it"
                 )
             );
         }
         event.trigger = "hard_compact".to_string();
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency): ~180,000 tokens (90.0%) → ~40,000 tokens (20.0%)"
-        );
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 0),
-            "📦 Compacted (emergency): ~180,000 tokens → ~40,000 tokens"
-        );
-        event.pre_tokens = None;
-        event.post_tokens = None;
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency): 100 older messages summarized"
-        );
-        event.messages_compacted = None;
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency)"
-        );
-        event.post_tokens = Some(40_000);
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency): now ~40,000 tokens (20.0%)"
-        );
-        event.pre_tokens = Some(180_000);
-        event.post_tokens = None;
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency): from ~180,000 tokens (90.0%)"
-        );
-        event.pre_tokens = Some(0);
-        event.post_tokens = Some(0);
-        assert_eq!(
-            App::format_compaction_complete_message(&event, 200_000),
-            "📦 Compacted (emergency): ~0 tokens (0.0%) → ~0 tokens (0.0%)"
-        );
+        event.messages_dropped = Some(90);
+        for (pre, post, messages, change) in [
+            (Some(180_000), Some(40_200), None, ": 180k → ~40.2k tokens"),
+            (None, None, Some(1_000), ": 1,000 older messages summarized"),
+            (None, None, Some(1), ": 1 older message summarized"),
+            (None, None, None, ""),
+            (None, Some(40_000), None, ": now ~40k tokens"),
+            (Some(180_000), None, None, ": from 180k tokens"),
+            (Some(0), Some(0), None, ": 0 → ~0 tokens"),
+        ] {
+            event.pre_tokens = pre;
+            event.post_tokens = post;
+            event.messages_compacted = messages;
+            assert_eq!(
+                App::format_compaction_complete_message(&event),
+                format!("📦 Compacted (emergency){change} · /context summary to read it")
+            );
+        }
     }
 
     #[test]

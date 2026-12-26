@@ -24,7 +24,6 @@ fn ssh_runtime_command(input: &str) -> Option<(&'static str, Vec<String>)> {
         "/skills" => "skills",
         "/refresh-model-list" => "refresh_model_list",
         "/init" => "init",
-        "/context" => "context",
         "/info" => "info",
         "/cache" => "cache",
         "/agent" | "/agents" => "agents",
@@ -300,6 +299,11 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         if super::ssh_sessions::handle_command(app, remote, trimmed).await? {
             return Ok(());
         }
+        if app_mod::conversation_state::context_commands::handle_remote(app, remote, trimmed)
+            .await?
+        {
+            return Ok(());
+        }
         if crate::tui::is_ssh_remote()
             && let Some((command, args)) = ssh_runtime_command(trimmed)
         {
@@ -377,7 +381,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             .or_else(|| trimmed.strip_prefix("/? "))
         {
             if let Some(help) = app.command_help(topic) {
-                app.push_display_message(DisplayMessage::system(help));
+                app.push_display_message(DisplayMessage::system(help).with_title("Help"));
             } else {
                 app.push_display_message(DisplayMessage::error(format!(
                     "Unknown command '{}'. Use /help to list commands.",
@@ -1590,19 +1594,6 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                 )
                 .await?;
             }
-            return Ok(());
-        }
-
-        if trimmed == "/compact" {
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::system(
-                    "📦 The chat is compacted as soon as the AI has finished this turn."
-                        .to_string(),
-                ));
-            } else {
-                app.set_status_notice("Requesting compaction");
-            }
-            remote.compact().await?;
             return Ok(());
         }
 

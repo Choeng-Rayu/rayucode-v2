@@ -631,3 +631,48 @@ async fn a_short_chat_is_refused_at_once() {
     assert_eq!(server.ai.asked.available_permits(), 0, "the AI was asked");
     assert!(!window.heard_about_a_compaction().await);
 }
+
+/// A turn can take many minutes. The answer must not wait for its end.
+#[tokio::test]
+async fn a_request_during_a_turn_is_answered_at_once() {
+    let _lock = crate::storage::lock_test_env();
+    let (home, _grace) = (Home::new(), short_grace());
+    let server = Server::new(&home, Ok("summary"));
+    for (chat, enough) in [
+        (server.chat("long", 40), true),
+        (server.chat("short", 4), false),
+    ] {
+        let mut window = server.window(&chat).await;
+        let agent = server.sessions.read().await.get(&chat).cloned().unwrap();
+        let running =
+            crate::turn_cancel_registry::register_active_turn(&chat, InterruptSignal::new());
+        let turn = agent.lock().await;
+        let (message, started, outcome_follows) = window.compact().await;
+        assert!(started && outcome_follows);
+        assert!(
+            message.contains("as soon as the AI has finished"),
+            "{message}"
+        );
+        // The window can still ask for other things.
+        assert!(!window.heard_about_a_compaction().await);
+
+        drop((turn, running));
+        drop(agent);
+        if enough {
+            window
+                .until(|event| matches!(event, ServerEvent::CompactResult { id: 0, .. }))
+                .await;
+            server.finish_summary().await;
+        }
+        match window.end_of_compaction().await {
+            ServerEvent::Compaction { .. } => assert!(enough),
+            ServerEvent::CompactionFailed { message, .. } => {
+                assert!(
+                    !enough && message.starts_with("Not enough messages"),
+                    "{message}"
+                );
+            }
+            event => panic!("unexpected: {event:?}"),
+        }
+    }
+}

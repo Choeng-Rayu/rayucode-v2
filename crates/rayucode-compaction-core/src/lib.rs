@@ -12,9 +12,6 @@ pub const COMPACTION_THRESHOLD: f32 = 0.80;
 /// hard-compact (drop old messages) so the API call doesn't fail.
 pub const CRITICAL_THRESHOLD: f32 = 0.95;
 
-/// Minimum threshold for manual compaction (can compact at any time above this)
-pub const MANUAL_COMPACT_MIN_THRESHOLD: f32 = 0.10;
-
 /// Keep this many recent turns verbatim (not summarized)
 pub const RECENT_TURNS_TO_KEEP: usize = 10;
 
@@ -465,7 +462,8 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
         .map(|block| match block {
             ContentBlock::Text { text, .. } => text.len(),
             ContentBlock::Reasoning { text } => text.len(),
-            ContentBlock::ReasoningTrace { text } => text.len(),
+            // Kept for the history only. No provider ever gets it again.
+            ContentBlock::ReasoningTrace { .. } => 0,
             ContentBlock::AnthropicThinking {
                 thinking,
                 signature,

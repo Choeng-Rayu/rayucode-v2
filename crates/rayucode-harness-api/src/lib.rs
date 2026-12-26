@@ -90,7 +90,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 ///   `--force`, `--dry-run`, and `--status`.
 /// - 24: `compaction_outcome_v1` capability; additive `ApiEvent::CompactionEnded`
 ///   telling when and how a compaction ended.
-pub const API_VERSION_MINOR: u32 = 24;
+/// - 25: `context_usage_v1` capability; `RuntimeCommand::Context` with the
+///   argument `usage` answers with just the sizes, also during a turn; additive
+///   `RuntimeCommand::Autocompact` and optional `ApiRequest::Compact.instructions`.
+pub const API_VERSION_MINOR: u32 = 25;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

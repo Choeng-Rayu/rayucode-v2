@@ -1211,6 +1211,10 @@ fn test_context_command_reports_session_context_snapshot() {
 
         app.input = "/context".to_string();
         app.submit_input();
+        assert_eq!(app.display_messages().last().unwrap().role, "context");
+
+        app.input = "/context debug".to_string();
+        app.submit_input();
 
         let msg = app
             .display_messages()
@@ -1218,8 +1222,6 @@ fn test_context_command_reports_session_context_snapshot() {
             .expect("missing context report");
         assert_eq!(msg.title.as_deref(), Some("Context"));
         assert!(msg.content.contains("Session Context"));
-        assert!(msg.content.contains("Prompt / Context Composition"));
-        assert!(msg.content.contains("Compaction"));
         assert!(msg.content.contains("Session State"));
         assert!(msg.content.contains("Todos"));
         assert!(msg.content.contains("Side Panel"));

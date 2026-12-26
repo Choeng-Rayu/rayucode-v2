@@ -99,7 +99,16 @@ fn render_single_line_system_notice(
     // readable. Markdown or a newline alone is not a reason to expand a notice.
     if matches!(
         msg.title.as_deref(),
-        Some("Skills" | "Context" | "Support" | "Cloud transfer" | "Todo completion" | "Rewind")
+        Some(
+            "Skills"
+                | "Context"
+                | "Auto-compact"
+                | "Help"
+                | "Support"
+                | "Cloud transfer"
+                | "Todo completion"
+                | "Rewind"
+        )
     ) || msg.content.starts_with("Shell command · ")
         || msg.content.starts_with("Authentication Status:")
         || (msg.content.contains('\n') && msg.content.contains("/cancel"))
@@ -698,6 +707,9 @@ fn preserve_hard_line_breaks_for_markdown(content: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+#[path = "ui_messages/context_usage.rs"]
+mod context_usage;
+pub(crate) use context_usage::render_context_message;
 #[path = "ui_messages/usage.rs"]
 mod usage;
 pub(crate) use usage::render_usage_message;
