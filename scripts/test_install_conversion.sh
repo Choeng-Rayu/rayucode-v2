@@ -119,6 +119,32 @@ grep -q '"stage":"installer_start".*"outcome":"success"' "$telemetry_log"
 grep -q '"stage":"installer_finish".*"outcome":"success"' "$telemetry_log"
 test "$(cat "$hotkey_setup_log")" = "setup-hotkey"
 
+# RayuCode Desktop and the VS Code extension used to make builds/stable itself a
+# link to versions/<version>. Linking stable/rayu through it replaced the program
+# with a link to itself, and the "successful" install could not start. The second
+# run starts from that broken state.
+app_builds="$tmp/home-app-first/.rayu/builds"
+mkdir -p "$app_builds/versions/1.2.3"
+printf 'engine from the app\n' > "$app_builds/versions/1.2.3/rayu"
+ln -s versions/1.2.3 "$app_builds/stable"
+for run in "app installed the same version" "program is already a link to itself"; do
+  PATH="$tmp/bin:$PATH" \
+  HOME="$tmp/home-app-first" \
+  RAYU_HOME="$tmp/home-app-first/.rayu" \
+  RAYU_INSTALL_DIR="$tmp/install-app-first" \
+  RAYU_SKIP_SERVER_RELOAD=1 \
+  RAYU_NO_TELEMETRY=1 \
+  bash "$repo_dir/scripts/install.sh" >/dev/null
+  if [ -L "$app_builds/stable" ] || [ -L "$app_builds/versions/1.2.3/rayu" ] ||
+    [ "$("$tmp/install-app-first/rayu" --version 2>&1)" != "rayu 1.2.3" ]; then
+    echo "installed rayu does not start: $run" >&2
+    exit 1
+  fi
+  rm -rf "$app_builds/stable" "$app_builds/versions/1.2.3/rayu"
+  ln -s versions/1.2.3 "$app_builds/stable"
+  ln -s "$app_builds/versions/1.2.3/rayu" "$app_builds/versions/1.2.3/rayu"
+done
+
 # If GitHub's release page is blocked, the static rayucode.com version endpoint
 # must keep the complete install path working.
 PATH="$tmp/bin:$PATH" \

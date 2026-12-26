@@ -1,3 +1,4 @@
+mod channel_links;
 mod paths;
 mod platform_support;
 mod source_state;
@@ -5,6 +6,8 @@ mod storage_helpers;
 mod upgrade_verify;
 mod version_gc;
 
+pub use channel_links::repair_channel_links;
+use channel_links::update_channel_symlink;
 pub use upgrade_verify::{
     MANAGED_SHA256_FILENAME, VerifiedUpgradeCandidate, apply_verified_candidate_runtime_env,
     discover_newer_managed_upgrade_candidate, discover_newer_managed_upgrade_candidate_in,
@@ -669,27 +672,6 @@ pub fn smoke_test_server_binary(binary: &Path) -> Result<()> {
 #[cfg(not(unix))]
 pub fn smoke_test_server_binary(binary: &Path) -> Result<()> {
     smoke_test_binary(binary)
-}
-
-fn update_channel_symlink(channel: &str, version: &str) -> Result<PathBuf> {
-    let channel_dir = builds_dir()?.join(channel);
-    storage::ensure_dir(&channel_dir)?;
-
-    let link_path = channel_dir.join(binary_name());
-    let target = version_binary_path(version)?;
-    if !target.exists() {
-        anyhow::bail!("Version binary not found at {:?}", target);
-    }
-
-    let temp = channel_dir.join(format!(
-        ".{}-{}-{}",
-        binary_stem(),
-        channel,
-        std::process::id()
-    ));
-    crate::platform_support::atomic_symlink_swap(&target, &link_path, &temp)?;
-
-    Ok(link_path)
 }
 
 /// Update stable symlink to point to a version and publish stable-version marker.

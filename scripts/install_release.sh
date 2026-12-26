@@ -115,6 +115,10 @@ done
 
 # Update stable symlink
 stable_dir="$builds_dir/stable"
+# Older desktop apps made this a link to a version; do not write through it.
+if [[ -L "$stable_dir" ]]; then
+  rm -f "$stable_dir"
+fi
 mkdir -p "$stable_dir"
 ln -sfn "$version_dir/rayu" "$stable_dir/rayu"
 if [[ -x "$version_dir/rayucode-harness-api-bridge" ]]; then
