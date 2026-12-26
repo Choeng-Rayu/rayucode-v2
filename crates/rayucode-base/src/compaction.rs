@@ -31,13 +31,14 @@ pub use rayucode_compaction_core::{
     CompactionAction, CompactionEvent, CompactionFailure, CompactionStats, DEFAULT_TOKEN_BUDGET,
     EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW, EMERGENCY_IMAGE_MAX_CHARS,
     EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD, MIN_TURNS_TO_KEEP,
-    PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP, SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT,
-    SYSTEM_OVERHEAD_TOKENS, Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt,
-    build_emergency_summary_text, compacted_summary_text_block, content_char_count,
-    effective_context_tokens_from_usage, emergency_strip_large_images,
-    emergency_truncate_large_payloads, emergency_truncate_large_payloads_in_contents,
-    estimate_compaction_tokens, is_image_rejection_error, is_request_payload_too_large_error,
-    mean_embedding, message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
+    OPENAI_COMPACTION_TOKEN_COST, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
+    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
+    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
+    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
+    emergency_strip_large_images, emergency_truncate_large_payloads,
+    emergency_truncate_large_payloads_in_contents, estimate_compaction_tokens,
+    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
+    message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
     semantic_cache_key, semantic_goal_text, semantic_message_text, strip_compaction_analysis,
     strip_large_images_in_contents, summary_payload_char_count,
 };
@@ -1911,7 +1912,7 @@ fn looks_like_refusal(text: &str) -> bool {
 #[path = "compaction_pending.rs"]
 mod pending;
 use pending::CONVERSATION_CHANGED;
-pub use pending::summarized_messages;
+pub use pending::{summarized_messages, summary_tokens};
 
 #[path = "compaction_transfer.rs"]
 mod transfer;
