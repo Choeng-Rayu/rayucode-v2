@@ -829,6 +829,8 @@ impl Agent {
                     self.session.id, err
                 ));
             }
+            let left = manager.effective_token_count_with(self.session.provider_messages());
+            crate::session_telemetry::save_compacted(&self.session, left as u64);
         }
     }
 
@@ -893,6 +895,9 @@ impl Agent {
             self.compaction_generation(),
         );
         self.session.save()?;
+        if let Some(left) = post_tokens {
+            crate::session_telemetry::save_compacted(&self.session, left);
+        }
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
                 "native_compaction_applied",
@@ -1567,7 +1572,7 @@ impl Agent {
     }
 
     pub fn token_usage_totals(&self) -> crate::protocol::TokenUsageTotals {
-        self.session.token_usage_totals()
+        crate::session_telemetry::usage_totals(&self.session)
     }
 }
 

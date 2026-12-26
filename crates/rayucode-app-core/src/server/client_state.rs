@@ -58,7 +58,7 @@ fn selected_provider_oauth_email(
 }
 
 fn optional_token_usage_totals(totals: TokenUsageTotals) -> Option<TokenUsageTotals> {
-    (totals.messages_with_token_usage > 0).then_some(totals)
+    (totals.messages_with_token_usage > 0 || totals.context_tokens.is_some()).then_some(totals)
 }
 
 fn optional_total_tokens(totals: TokenUsageTotals) -> Option<(u64, u64)> {
@@ -842,7 +842,7 @@ async fn send_history_from_persisted_session(
         }
     };
     timing.stage("render");
-    let token_usage_totals = session.token_usage_totals();
+    let token_usage_totals = crate::session_telemetry::usage_totals(&session);
     let (rendered_messages, images) = crate::session::render_messages_and_images(&session);
     // Extract the small metadata fields we need, then drop the full Session
     // (including its message transcript) before building and serializing the

@@ -780,6 +780,7 @@ fn test_history_event_roundtrip_preserves_side_panel_snapshot() -> Result<()> {
             cache_reported_input_tokens: 100,
             cache_read_input_tokens: 80,
             cache_creation_input_tokens: 10,
+            context_tokens: Some(110),
         }),
         all_sessions: Vec::new(),
         client_count: None,
@@ -840,10 +841,9 @@ fn test_history_event_roundtrip_preserves_side_panel_snapshot() -> Result<()> {
     assert_eq!(provider_name.as_deref(), Some("openai"));
     assert_eq!(provider_model.as_deref(), Some("gpt-5.4"));
     assert_eq!(total_tokens, Some((123, 45)));
-    assert_eq!(
-        token_usage_totals.map(|totals| totals.cache_read_input_tokens),
-        Some(80)
-    );
+    let totals = token_usage_totals.expect("totals");
+    assert_eq!(totals.cache_read_input_tokens, 80);
+    assert_eq!(totals.context_tokens, Some(110));
     assert_eq!(messages.len(), 1);
     assert_eq!(side_panel.focused_page_id.as_deref(), Some("page-1"));
     assert_eq!(side_panel.pages.len(), 1);

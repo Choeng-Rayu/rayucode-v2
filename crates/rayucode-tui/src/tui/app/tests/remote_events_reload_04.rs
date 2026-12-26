@@ -1569,6 +1569,7 @@ fn test_resumed_session_seeds_cost_from_history_token_totals() {
         cache_reported_input_tokens: 1_000,
         cache_read_input_tokens: 40_000,
         cache_creation_input_tokens: 100_000,
+        context_tokens: None,
     };
     app.seed_cost_from_history_totals(&totals);
 
@@ -1596,6 +1597,19 @@ fn test_resumed_session_seeds_cost_from_history_token_totals() {
     oauth_app.remote_resolved_credential = Some(rayucode_provider_core::ResolvedCredential::Oauth);
     oauth_app.seed_cost_from_history_totals(&totals);
     assert_eq!(oauth_app.cost.total_cost, 0.0);
+}
+
+#[test]
+fn opened_chat_shows_the_context_of_its_last_request_until_the_next_report() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_token_usage_totals = Some(crate::protocol::TokenUsageTotals {
+        context_tokens: Some(48_000),
+        ..Default::default()
+    });
+    assert_eq!(app.current_stream_context_tokens(), Some(48_000));
+    app.apply_stream_usage_input_report(Some(52_000), None, None);
+    assert_eq!(app.current_stream_context_tokens(), Some(52_000));
 }
 
 #[test]

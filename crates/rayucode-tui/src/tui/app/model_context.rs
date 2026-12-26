@@ -1318,6 +1318,19 @@ impl App {
         )
     }
 
+    /// Show how full the context of a saved chat is, until the server sends the
+    /// same number with its history.
+    pub(super) fn show_saved_context(&mut self, session: &Session) {
+        let usage = crate::session_telemetry::usage_totals(session);
+        self.remote_token_usage_totals = usage.context_tokens.map(|_| usage);
+    }
+
+    /// Totals of the saved part of a chat, if its models reported cached tokens.
+    pub(super) fn saved_cache_usage(&self) -> Option<crate::protocol::TokenUsageTotals> {
+        self.remote_token_usage_totals
+            .filter(|usage| usage.cache_reported_input_tokens > 0)
+    }
+
     pub(super) fn current_stream_context_tokens(&self) -> Option<u64> {
         // After a compaction event the last usage report describes the old,
         // pre-compaction message list; report "unknown" so the UI falls back
@@ -1327,7 +1340,11 @@ impl App {
             return self.remote_compaction.context_tokens;
         }
         if self.streaming.streaming_input_tokens == 0 {
-            return None;
+            // No answer since this chat was opened. A connected client sees text
+            // that was compacted away, so its own estimate can be far too high.
+            return self
+                .remote_token_usage_totals
+                .and_then(|totals| totals.context_tokens);
         }
         Some(self.effective_context_tokens_from_usage(
             self.streaming.streaming_input_tokens,
