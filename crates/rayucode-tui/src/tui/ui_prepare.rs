@@ -10,9 +10,9 @@ use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
 #[path = "ui_prepare/live_and_links.rs"]
 mod live_and_links;
 use live_and_links::{
-    empty_prepared_messages, extend_prepared_links_and_toggles, linkify_assistant_range_into,
-    prepare_live_reasoning, prepare_streaming_cached, prepend_prepared_links_and_toggles,
-    remap_wrapped_links_and_toggles, resolve_working_dir,
+    empty_prepared_messages, extend_prepared_links_and_toggles, linked_prompt_end,
+    linkify_message_range_into, prepare_live_reasoning, prepare_streaming_cached,
+    prepend_prepared_links_and_toggles, remap_wrapped_links_and_toggles, resolve_working_dir,
 };
 
 /// Memoized auxiliary render data for an assistant message (markdown line
@@ -1480,6 +1480,7 @@ fn render_message_into(
             let distance = ctx.total_prompts + ctx.pending_count + 1 - acc.prompt_num;
             let num_color = rainbow_prompt_color(distance);
             let displayed_prompt_num = acc.prompt_num + ctx.prompt_number_offset;
+            let prompt_start_line = acc.lines.len();
             push_user_prompt_lines(
                 &mut acc.lines,
                 &mut acc.raw_plain_lines,
@@ -1490,6 +1491,15 @@ fn render_message_into(
                 num_color,
                 &msg.content,
                 align,
+            );
+            let linked_end = linked_prompt_end(&acc.lines, prompt_start_line);
+            linkify_message_range_into(
+                &mut acc.lines[..linked_end],
+                prompt_start_line,
+                ctx.working_dir.as_deref(),
+                ctx.messages,
+                &acc.session_paths_cache,
+                &mut acc.file_links,
             );
             if !crate::session::is_attached_image_label_text(&msg.content) {
                 let ordinal = acc.anchor_prompt_ordinal;
@@ -1573,7 +1583,7 @@ fn render_message_into(
                     ));
                 }
             }
-            linkify_assistant_range_into(
+            linkify_message_range_into(
                 &mut acc.lines,
                 assistant_start_line,
                 ctx.working_dir.as_deref(),

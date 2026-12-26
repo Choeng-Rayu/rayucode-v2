@@ -41,10 +41,10 @@ pub(super) fn resolve_working_dir(app: &dyn TuiState) -> Option<PathBuf> {
         })
 }
 
-/// Linkify an unwrapped assistant message range in-place BEFORE line wrapping so
+/// Linkify the unwrapped lines of a message in-place BEFORE line wrapping so
 /// long file paths that split across multiple visual rows keep their styling and
 /// remain clickable on every wrapped segment.
-pub(super) fn linkify_assistant_range_into(
+pub(super) fn linkify_message_range_into(
     lines: &mut [Line<'static>],
     start_line: usize,
     working_dir: Option<&Path>,
@@ -69,6 +69,18 @@ pub(super) fn linkify_assistant_range_into(
         link.abs_line += start_line;
         link
     }));
+}
+
+/// Where to stop looking for paths in a message that the user sent. It can be a
+/// pasted log with thousands of them, and each one is looked up on the disk.
+pub(super) fn linked_prompt_end(lines: &[Line<'_>], start_line: usize) -> usize {
+    const MAX_BYTES: usize = 16 * 1024;
+    let mut bytes = 0;
+    let linked = lines[start_line..].iter().take_while(|line| {
+        bytes += line.spans.iter().map(|s| s.content.len()).sum::<usize>();
+        bytes <= MAX_BYTES
+    });
+    start_line + linked.count()
 }
 
 pub(super) fn remap_wrapped_links_and_toggles(

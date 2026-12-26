@@ -239,3 +239,18 @@ fn test_active_file_diff_context_resolves_visible_edit() {
     assert_eq!(active.msg_index, 7);
     assert_eq!(active.file_path, "src/two.rs");
 }
+
+#[test]
+fn a_long_pasted_message_only_gets_links_at_its_beginning() {
+    let links = |text: String| {
+        let state = TestState {
+            display_messages: vec![DisplayMessage::user(text)],
+            working_dir: Some(env!("CARGO_MANIFEST_DIR").into()),
+            ..Default::default()
+        };
+        prepare::prepare_body(&state, 90, false).file_links.len()
+    };
+    assert_eq!(links("Look at Cargo.toml and src/lib.rs".into()), 2);
+    let pasted = links("src/lib.rs:1 failed\n".repeat(5_000));
+    assert!((100..1_000).contains(&pasted), "{pasted} links");
+}
