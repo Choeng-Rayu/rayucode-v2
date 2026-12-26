@@ -23,6 +23,9 @@ pub struct SessionTelemetry {
     pub account_label: Option<String>,
     #[serde(default)]
     pub account_usage: Option<rayucode_protocol::AccountUsageSnapshot>,
+    /// `context_tokens` is what a compaction left over. No request measured it yet.
+    #[serde(default)]
+    pub estimated: bool,
 }
 
 fn path(session_id: &str) -> Option<std::path::PathBuf> {
@@ -48,9 +51,6 @@ pub fn save_context(
     credential: Option<rayucode_provider_core::ResolvedCredential>,
     account_label: Option<String>,
 ) {
-    let Some(path) = path(&session.id) else {
-        return;
-    };
     let account_usage = if matches!(
         credential,
         Some(rayucode_provider_core::ResolvedCredential::Oauth)
@@ -84,7 +84,7 @@ pub fn save_context(
     } else {
         None
     };
-    let snapshot = SessionTelemetry {
+    write(&SessionTelemetry {
         session_id: session.id.clone(),
         model: session.model.clone(),
         provider: session.provider_key.clone(),
@@ -97,15 +97,65 @@ pub fn save_context(
         credential,
         account_label,
         account_usage,
+        estimated: false,
+    });
+}
+
+/// Keep what a compaction left over, until the next request measures it.
+pub fn save_compacted(session: &Session, context_tokens: u64) {
+    write(&SessionTelemetry {
+        session_id: session.id.clone(),
+        measured_at: chrono::Utc::now(),
+        context_tokens,
+        compaction: session.compaction.clone(),
+        estimated: true,
+        ..Default::default()
+    });
+}
+
+fn write(snapshot: &SessionTelemetry) {
+    let Some(path) = path(&snapshot.session_id) else {
+        return;
     };
     // Best-effort UI metadata must never fail a provider turn.
-    if let Err(error) = crate::storage::write_json_fast(&path, &snapshot) {
+    if let Err(error) = crate::storage::write_json_fast(&path, snapshot) {
         crate::logging::warn(&format!("Could not save session telemetry: {error:#}"));
     }
 }
 
 pub fn load_context(session: &Session) -> Option<SessionTelemetry> {
-    let bytes = match std::fs::read(path(&session.id)?) {
+    read_context(&session.id).filter(|snapshot| snapshot.matches_session(session))
+}
+
+/// Context size of the last request that is still part of this chat, also after
+/// `/rewind` and on another model, or what a compaction since then left over.
+fn context_tokens(session: &Session) -> Option<u64> {
+    let latest = read_context(&session.id)?;
+    if latest.compaction != session.compaction {
+        return None;
+    }
+    if latest.estimated {
+        return Some(latest.context_tokens);
+    }
+    session
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| message.token_usage.as_ref()?.prompt_tokens)
+        // A bigger one was sent before the last compaction.
+        .filter(|tokens| *tokens <= latest.context_tokens)
+}
+
+/// What this chat has used so far, and how full its context is.
+pub fn usage_totals(session: &Session) -> rayucode_protocol::TokenUsageTotals {
+    rayucode_protocol::TokenUsageTotals {
+        context_tokens: context_tokens(session),
+        ..session.token_usage_totals()
+    }
+}
+
+fn read_context(session_id: &str) -> Option<SessionTelemetry> {
+    let bytes = match std::fs::read(path(session_id)?) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
@@ -113,19 +163,19 @@ pub fn load_context(session: &Session) -> Option<SessionTelemetry> {
             return None;
         }
     };
-    let snapshot: SessionTelemetry = match serde_json::from_slice(&bytes) {
-        Ok(snapshot) => snapshot,
+    match serde_json::from_slice(&bytes) {
+        Ok(snapshot) => Some(snapshot),
         Err(error) => {
             crate::logging::warn(&format!("Could not decode session telemetry: {error}"));
-            return None;
+            None
         }
-    };
-    snapshot.matches_session(session).then_some(snapshot)
+    }
 }
 
 impl SessionTelemetry {
     pub fn matches_session(&self, session: &Session) -> bool {
-        self.session_id == session.id
+        !self.estimated
+            && self.session_id == session.id
             && self.model == session.model
             && self.provider == session.provider_key
             && self.route_api_method == session.route_api_method
@@ -137,19 +187,68 @@ impl SessionTelemetry {
 mod tests {
     use super::*;
 
+    struct HomeGuard(Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            if let Some(home) = &self.0 {
+                crate::env::set_var("RAYU_HOME", home);
+            } else {
+                crate::env::remove_var("RAYU_HOME");
+            }
+        }
+    }
+
+    #[test]
+    fn context_size_follows_rewind_model_switch_and_compaction() {
+        let _lock = crate::storage::lock_test_env();
+        let _home = HomeGuard(std::env::var_os("RAYU_HOME"));
+        let directory = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", directory.path());
+        let mut session = Session::create_with_id("context-size-test".into(), None, None);
+        let request = |session: &mut Session, tokens: u64| {
+            session.add_message(crate::message::Role::Assistant, Vec::new());
+            session.messages.last_mut().unwrap().token_usage =
+                crate::session::StoredTokenUsage::from_report(
+                    tokens,
+                    Some(tokens),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                );
+            save_context(session, tokens, Some(200_000), "rayu", None, None);
+        };
+        assert_eq!(usage_totals(&session).context_tokens, None);
+        request(&mut session, 40_000);
+        request(&mut session, 90_000);
+        session.model = Some("another-model".into());
+        assert_eq!(usage_totals(&session).context_tokens, Some(90_000));
+
+        session.truncate_messages(1);
+        assert_eq!(usage_totals(&session).context_tokens, Some(40_000));
+
+        session.compaction = Some(rayucode_session_types::StoredCompactionState {
+            summary_text: "so far".into(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 1,
+            original_turn_count: 1,
+            compacted_count: 1,
+        });
+        assert_eq!(usage_totals(&session).context_tokens, None);
+        save_compacted(&session, 15_000);
+        assert_eq!(usage_totals(&session).context_tokens, Some(15_000));
+        assert!(load_context(&session).is_none(), "nothing measured it");
+        request(&mut session, 12_000);
+        assert_eq!(usage_totals(&session).context_tokens, Some(12_000));
+
+        // Back to an answer from before the compaction.
+        session.truncate_messages(1);
+        assert_eq!(usage_totals(&session).context_tokens, None);
+    }
+
     #[test]
     fn durable_measurement_roundtrips_and_rejects_changed_identity() {
         let _lock = crate::storage::lock_test_env();
-        struct HomeGuard(Option<std::ffi::OsString>);
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                if let Some(home) = &self.0 {
-                    crate::env::set_var("RAYU_HOME", home);
-                } else {
-                    crate::env::remove_var("RAYU_HOME");
-                }
-            }
-        }
         let _home = HomeGuard(std::env::var_os("RAYU_HOME"));
         let directory = tempfile::tempdir().unwrap();
         crate::env::set_var("RAYU_HOME", directory.path());

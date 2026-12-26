@@ -1582,7 +1582,6 @@ impl App {
             self.invalidate_side_pane_images_signature();
         }
         let render_ms = render_start.elapsed().as_millis();
-
         let image_ms = 0;
         self.set_side_panel_snapshot(
             crate::side_panel::snapshot_for_session(session_id).unwrap_or_default(),
@@ -1591,6 +1590,7 @@ impl App {
             self.remote_available_service_tiers = None;
         }
         self.remote_session_id = Some(session_id.to_string());
+        self.show_saved_context(&session);
         session.strip_transcript_for_remote_client();
         // Strip clears transcript vectors but keeps capacity; free buffers.
         session.messages.shrink_to_fit();

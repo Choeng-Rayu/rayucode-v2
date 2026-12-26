@@ -991,8 +991,8 @@ fn cache_stats_uses_remote_history_token_usage_totals() {
         cache_reported_input_tokens: 1_000_000,
         cache_read_input_tokens: 600_000,
         cache_creation_input_tokens: 50_000,
+        context_tokens: None,
     });
-
     assert!(super::state_ui::handle_info_command(
         &mut app,
         "/cache stats"

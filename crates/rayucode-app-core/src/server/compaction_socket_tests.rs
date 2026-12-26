@@ -483,6 +483,35 @@ async fn closing_the_window_still_saves_the_summary() {
 }
 
 #[tokio::test]
+async fn a_chat_opened_right_after_a_compaction_shows_its_new_size() {
+    let _lock = crate::storage::lock_test_env();
+    let home = Home::new();
+    let server = Server::new(&home, Ok("summary"));
+    let long = server.chat("long", 40);
+
+    let mut window = server.window(&long).await;
+    assert!(window.compact().await.1);
+    server.finish_summary().await;
+    let ServerEvent::Compaction { post_tokens, .. } = window.end_of_compaction().await else {
+        panic!("the summary was not used");
+    };
+    window
+        .send(json!({"type": "resume_session", "session_id": long}))
+        .await;
+    let ServerEvent::History {
+        token_usage_totals, ..
+    } = window
+        .until(|event| matches!(event, ServerEvent::History { .. }))
+        .await
+    else {
+        unreachable!();
+    };
+    let shown = token_usage_totals.and_then(|totals| totals.context_tokens);
+    assert!(shown.is_some_and(|tokens| tokens < 4_000), "{shown:?}");
+    assert_eq!(shown, post_tokens);
+}
+
+#[tokio::test]
 async fn a_window_opened_while_the_first_one_closes_takes_the_chat_over() {
     let _lock = crate::storage::lock_test_env();
     let (home, _grace) = (Home::new(), short_grace());
