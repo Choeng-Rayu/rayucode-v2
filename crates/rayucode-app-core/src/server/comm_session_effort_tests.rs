@@ -1,6 +1,11 @@
 #[test]
 fn swarm_spawn_effort_prefers_explicit_then_config_pin_then_inherit() {
-    use super::super::resolve_swarm_spawn_effort;
+    let resolve_swarm_spawn_effort = |explicit, configured| {
+        super::super::spawn_policy::resolve_subagent_effort_for_model(
+            explicit, None, None, configured, None, None, None,
+            rayucode_core::product::Product::Cli,
+        )
+    };
 
     // Explicit spawn argument wins over the config pin (#1165).
     assert_eq!(
@@ -24,6 +29,66 @@ fn swarm_spawn_effort_prefers_explicit_then_config_pin_then_inherit() {
     assert_eq!(
         resolve_swarm_spawn_effort(Some(""), Some("")),
         Some("low".to_string())
+    );
+}
+
+#[test]
+fn subagent_spawn_effort_precedence_and_unsupported_model_default() {
+    use super::super::spawn_policy::resolve_subagent_effort_for_model as resolve;
+    use rayucode_core::product::Product;
+
+    // DeepSeek ladder lacks xhigh and its route default is medium, not low.
+    // An unsupported highest-priority pin (old session value) must fall back to
+    // the model default, never a lower global pin and never hardcoded low.
+    assert_eq!(
+        resolve(None, Some("xhigh"), None, Some("low"), Some("deepseek"), None, Some("deepseek-reasoner"), Product::Desktop),
+        Some("medium".to_string())
+    );
+    // Desktop/VS Code with no pins use the model default (medium on deepseek).
+    assert_eq!(
+        resolve(None, None, None, None, Some("deepseek"), None, Some("deepseek-reasoner"), Product::Desktop),
+        Some("medium".to_string())
+    );
+    assert_eq!(
+        resolve(None, None, None, None, Some("deepseek"), None, Some("deepseek-reasoner"), Product::Vscode),
+        Some("medium".to_string())
+    );
+    // CLI unset keeps legacy low default; known non-effort models on Desktop/VSC
+    // return None (never pin low or an unsupported level), while CLI stays legacy.
+    assert_eq!(
+        resolve(None, None, None, None, Some("deepseek"), None, Some("deepseek-reasoner"), Product::Cli),
+        Some("low".to_string())
+    );
+    assert_eq!(
+        resolve(None, None, None, None, Some("anthropic"), None, Some("claude-haiku-4-5"), Product::Desktop),
+        None
+    );
+    assert_eq!(
+        resolve(Some("high"), None, None, None, Some("anthropic"), None, Some("claude-haiku-4-5"), Product::Vscode),
+        None
+    );
+    assert_eq!(
+        resolve(None, None, None, None, Some("anthropic"), None, Some("claude-haiku-4-5"), Product::Cli),
+        Some("low".to_string())
+    );
+    // Fallback to API method when provider_key is absent (or auto) works.
+    assert_eq!(
+        resolve(Some("medium"), None, None, None, None, Some("openai-api"), Some("gpt-5-pro"), Product::Desktop).as_deref(),
+        Some("high")
+    );
+
+    // Full precedence: explicit > chat > persona > global when supported.
+    let ds = Some("deepseek");
+    let model = Some("deepseek-reasoner");
+    assert_eq!(resolve(Some("max"), Some("high"), Some("medium"), Some("low"), ds, None, model, Product::Desktop).as_deref(), Some("max"));
+    assert_eq!(resolve(None, Some("high"), Some("medium"), Some("low"), ds, None, model, Product::Desktop).as_deref(), Some("high"));
+    assert_eq!(resolve(None, None, Some("medium"), Some("low"), ds, None, model, Product::Desktop).as_deref(), Some("medium"));
+    assert_eq!(resolve(None, None, None, Some("low"), ds, None, model, Product::Desktop).as_deref(), Some("low"));
+
+    // gpt-5-pro only supports high: explicit medium falls back to model default high.
+    assert_eq!(
+        resolve(Some("medium"), None, None, None, Some("openai-api"), None, Some("gpt-5-pro"), Product::Desktop).as_deref(),
+        Some("high")
     );
 }
 

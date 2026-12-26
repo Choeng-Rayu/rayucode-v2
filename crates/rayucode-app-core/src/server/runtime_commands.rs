@@ -458,23 +458,10 @@ pub(super) async fn execute_for_product(
             agents_snapshot_json(agent, global, client_product)
         }
         RuntimeCommand::SubagentModel => {
-            let (global, effective_args) = match args.split_first() {
-                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => (true, rest),
-                _ => (false, args),
-            };
-            match effective_args {
-                [] => {}
-                [arg] if matches!(arg.as_str(), "status" | "show") => {}
-                [model] => {
-                    let next = normalize_agent_model_arg(model);
-                    if global {
-                        crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
-                    } else {
-                        agent.set_agent_model_override("swarm", next)?;
-                    }
-                }
-                _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
-            }
+            let session_id = agent.session_id().to_owned();
+            let global = apply_subagent_command(args, Some(&session_id), |model| {
+                agent.set_agent_model_override("swarm", model)
+            })?;
             let data = subagent_model_snapshot_json(agent, global, client_product);
             let message = format_subagent_model_snapshot_message(&data);
             return Ok((data, message));
@@ -2509,19 +2496,7 @@ pub(super) async fn execute_global_for(
             Ok((data, message))
         }
         RuntimeCommand::SubagentModel => {
-            let effective_args = match args.split_first() {
-                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => rest,
-                _ => args,
-            };
-            match effective_args {
-                [] => {}
-                [arg] if matches!(arg.as_str(), "status" | "show") => {}
-                [model] => {
-                    let next = normalize_agent_model_arg(model);
-                    crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
-                }
-                _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
-            }
+            apply_subagent_command(args, None, |_| unreachable!("global command"))?;
             let data = global_subagent_model_snapshot_json(provider_template, client_product);
             let message = format_subagent_model_snapshot_message(&data);
             Ok((data, message))
@@ -3196,28 +3171,75 @@ pub(super) fn execute_subagent_model_lock_free(
     client_product: rayucode_core::product::Product,
     args: &[String],
 ) -> Result<(Value, String)> {
-    let (global, effective_args) = match args.split_first() {
-        Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => (true, rest),
-        _ => (false, args),
-    };
     let mut stub_session = load_lock_free_session(session_id);
-    match effective_args {
-        [] => {}
-        [arg] if matches!(arg.as_str(), "status" | "show") => {}
-        [model] => {
-            let next = normalize_agent_model_arg(model);
-            if global {
-                crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
-            } else {
-                stub_session.set_agent_model_override("swarm", next)?;
-            }
-        }
-        _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
-    }
+    let global = apply_subagent_command(args, Some(session_id), |model| {
+        stub_session.set_agent_model_override("swarm", model)
+    })?;
     let data =
         session_subagent_model_snapshot_lock_free(&stub_session, provider, client_product, global);
     let message = format_subagent_model_snapshot_message(&data);
     Ok((data, message))
+}
+
+/// Apply the same scoped rule for live, lock-free and global command handlers.
+fn apply_subagent_command(
+    args: &[String],
+    session_id: Option<&str>,
+    set_session_model: impl FnOnce(Option<String>) -> Result<()>,
+) -> Result<bool> {
+    let (target, args) = match args.split_first() {
+        Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => (None, rest),
+        _ => (session_id, args),
+    };
+    if let Some(effort) = parse_subagent_effort_command(args)? {
+        match target {
+            Some(id) => crate::session::Session::set_subagent_effort_for(id, effort)?,
+            None => crate::config::Config::set_swarm_effort_default(effort.as_deref())?,
+        }
+    } else {
+        match args {
+            [] => {}
+            [arg] if matches!(arg.as_str(), "status" | "show") => {}
+            [model] => {
+                let next = normalize_agent_model_arg(model);
+                match target {
+                    Some(_) => set_session_model(next)?,
+                    None => crate::config::Config::set_agent_model_default("swarm", next.as_deref())?,
+                }
+            }
+            _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
+        }
+    }
+    Ok(target.is_none())
+}
+
+/// Parse `["effort", value]` (after stripping any leading `global`) for
+/// `RuntimeCommand::SubagentModel`. Returns `Ok(None)` when not an effort
+/// command, `Ok(Some(None))` for `"default"` (clear effort only), and
+/// `Ok(Some(Some(level)))` for a canonical reasoning effort value. `"none"` is a
+/// valid effort level, never a clear sentinel.
+fn parse_subagent_effort_command(effective_args: &[String]) -> Result<Option<Option<String>>> {
+    if !effective_args
+        .first()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("effort"))
+    {
+        return Ok(None);
+    }
+    let [_, raw] = effective_args else {
+        bail!(
+            "Usage: /subagent-model [global] effort [default|none|minimal|low|medium|high|xhigh|max]"
+        );
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Ok(Some(None));
+    }
+    let Some(canonical) = rayucode_provider_core::canonical_reasoning_effort(trimmed) else {
+        bail!(
+            "Unsupported subagent effort '{trimmed}'. Expected default, none, minimal, low, medium, high, xhigh, or max."
+        );
+    };
+    Ok(Some(Some(canonical.to_string())))
 }
 
 /// Whether an `Agents` or `SubagentModel` runtime command invocation mutates
@@ -3248,6 +3270,12 @@ pub(super) fn command_mutates_agent_models(command: RuntimeCommand, args: &[Stri
                 Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => rest,
                 _ => args,
             };
+            if effective_args
+                .first()
+                .is_some_and(|arg| arg.eq_ignore_ascii_case("effort"))
+            {
+                return false;
+            }
             matches!(
                 effective_args,
                 [model] if !matches!(model.to_ascii_lowercase().as_str(), "status" | "show")
@@ -3294,6 +3322,8 @@ fn format_subagent_model_snapshot_message(data: &Value) -> String {
 struct SubagentModelPayloadArgs {
     saved_model: Option<String>,
     configured_default: Option<String>,
+    session_effort: Option<String>,
+    configured_effort: Option<String>,
     inherit_model: String,
     overrides: Value,
     profiles: Vec<Value>,
@@ -3308,6 +3338,8 @@ fn build_subagent_model_payload(args: SubagentModelPayloadArgs) -> Value {
     let SubagentModelPayloadArgs {
         saved_model,
         configured_default,
+        session_effort,
+        configured_effort,
         inherit_model,
         overrides,
         profiles,
@@ -3317,46 +3349,36 @@ fn build_subagent_model_payload(args: SubagentModelPayloadArgs) -> Value {
         decision,
         rayu_default,
     } = args;
+    let mut data = json!({
+        "scope": if global { "global" } else { "session" },
+        "model": saved_model,
+        "configured_default": configured_default,
+        "session_effort": session_effort,
+        "configured_effort": configured_effort,
+        "supports_effort_override": true,
+        "inherit_model": inherit_model,
+        "rayu_default_subagent_model": rayu_default.configured_model(),
+        "overrides": overrides,
+        "profiles": profiles,
+        "models": models,
+        "routes": routes,
+    });
     match decision {
         Ok(decision) => {
-            let effective_model = decision.display_model();
-            let source_label = decision.source_summary();
-            let source = decision.source;
-            let fallback_reason = decision.fallback_reason;
-            let legacy_conflict = decision.legacy_conflict.clone();
-            json!({
-                "scope": if global { "global" } else { "session" },
-                "model": saved_model,
-                "configured_default": configured_default,
-                "inherit_model": inherit_model,
-                "effective_model": effective_model,
-                "source": source,
-                "source_label": source_label,
-                "fallback_reason": fallback_reason,
-                "rayu_default_subagent_model": rayu_default.configured_model(),
-                "legacy_conflict": legacy_conflict,
-                "decision": decision,
-                "overrides": overrides,
-                "profiles": profiles,
-                "models": models,
-                "routes": routes,
-            })
+            data["effective_model"] = json!(decision.display_model());
+            data["source"] = json!(decision.source);
+            data["source_label"] = json!(decision.source_summary());
+            data["fallback_reason"] = json!(decision.fallback_reason);
+            data["legacy_conflict"] = json!(decision.legacy_conflict);
+            data["decision"] = json!(decision);
         }
-        Err(error) => json!({
-            "scope": if global { "global" } else { "session" },
-            "model": saved_model,
-            "configured_default": configured_default,
-            "inherit_model": inherit_model,
-            "effective_model": saved_model.clone().unwrap_or(inherit_model),
-            "source_label": format!("invalid saved choice: {error}"),
-            "decision_error": error.to_string(),
-            "rayu_default_subagent_model": rayu_default.configured_model(),
-            "overrides": overrides,
-            "profiles": profiles,
-            "models": models,
-            "routes": routes,
-        }),
+        Err(error) => {
+            data["effective_model"] = json!(saved_model.unwrap_or(inherit_model));
+            data["source_label"] = json!(format!("invalid saved choice: {error}"));
+            data["decision_error"] = json!(error.to_string());
+        }
     }
+    data
 }
 
 fn annotated_profiles_json(
@@ -3414,6 +3436,8 @@ fn session_subagent_model_snapshot_lock_free(
     build_subagent_model_payload(SubagentModelPayloadArgs {
         saved_model: session.effective_subagent_model(),
         configured_default: config.agents.swarm_model,
+        session_effort: crate::session::Session::read_subagent_effort(&session.id),
+        configured_effort: config.agents.swarm_effort.clone(),
         inherit_model,
         overrides: json!(session.current_agent_model_overrides()),
         profiles: annotated_profiles_json(&effective_profiles, &session_profiles),
@@ -3530,6 +3554,8 @@ fn global_subagent_model_snapshot_json(
     build_subagent_model_payload(SubagentModelPayloadArgs {
         saved_model: config.agents.swarm_model.clone(),
         configured_default: config.agents.swarm_model,
+        session_effort: None,
+        configured_effort: config.agents.swarm_effort.clone(),
         inherit_model: provider.model(),
         overrides: json!({}),
         profiles: annotated_profiles_json(&global_profiles, &[]),
@@ -3764,6 +3790,8 @@ fn subagent_model_snapshot_json(
     build_subagent_model_payload(SubagentModelPayloadArgs {
         saved_model: agent.subagent_model(),
         configured_default: config.agents.swarm_model,
+        session_effort: crate::session::Session::read_subagent_effort(&session.id),
+        configured_effort: config.agents.swarm_effort.clone(),
         inherit_model: agent.provider_model(),
         overrides: agent.runtime_agent_model_overrides(),
         profiles: annotated_profiles_json(&effective_profiles, &session_profiles),

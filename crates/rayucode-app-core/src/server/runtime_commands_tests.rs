@@ -778,5 +778,178 @@ async fn agents_profiles_and_subagent_model_roundtrip() {
     assert!(tb.get("mcp_tools").is_some());
 }
 
+#[tokio::test]
+async fn subagent_effort_command_scopes_persist_without_mutating_models() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::TempDir::new().unwrap();
+    let old_home = std::env::var_os("RAYU_HOME");
+    let old_effort_env = std::env::var_os("RAYU_SWARM_EFFORT");
+    crate::env::set_var("RAYU_HOME", home.path());
+    crate::env::remove_var("RAYU_SWARM_EFFORT");
+    crate::config::Config::invalidate_cache();
+
+    let result: anyhow::Result<()> = async {
+        let provider: Arc<dyn crate::provider::Provider> = Arc::new(NoInferenceProvider::default());
+        let registry = crate::tool::Registry::new(provider.clone()).await;
+        let mut agent = Agent::new_with_initial_working_dir(provider.clone(), registry, home.path().to_str());
+        let sid = agent.session_id().to_string();
+        let product = rayucode_core::product::Product::Desktop;
+
+        // Pin a session model first; effort writes must never alter it.
+        let (initial, _) = execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["openai-api:gpt-5.5".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial["supports_effort_override"], Value::Bool(true));
+        assert!(initial["session_effort"].is_null());
+        assert!(initial["configured_effort"].is_null());
+        let pinned_model = initial["model"].clone();
+        let pinned_default = initial["configured_default"].clone();
+
+        let (set_sess, _) = execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["effort".into(), " High ".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .unwrap();
+        assert_eq!(set_sess["session_effort"], "high");
+        assert_eq!(set_sess["model"], pinned_model);
+        assert_eq!(crate::session::Session::read_subagent_effort(&sid).as_deref(), Some("high"));
+
+        // Global effort stays separate from session effort and model default.
+        let (set_glob, _) = execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["global".into(), "effort".into(), "medium".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .unwrap();
+        assert_eq!(set_glob["configured_effort"], "medium");
+        assert_eq!(set_glob["model"], pinned_model);
+        assert_eq!(set_glob["configured_default"], pinned_default);
+        assert_eq!(crate::config::Config::load().agents.swarm_model, pinned_default.as_str().map(str::to_string));
+
+        // Session status still reports its own override alongside global.
+        let (status, _) = execute_subagent_model_lock_free(
+            &sid,
+            &provider,
+            product,
+            &["status".into()],
+        )
+        .unwrap();
+        assert_eq!(status["session_effort"], "high");
+        assert_eq!(status["configured_effort"], "medium");
+        assert_eq!(status["supports_effort_override"], Value::Bool(true));
+
+        // "none" is a real effort value, not a clear sentinel.
+        let (set_none, _) = execute_subagent_model_lock_free(
+            &sid,
+            &provider,
+            product,
+            &["global".into(), "effort".into(), "none".into()],
+        )
+        .unwrap();
+        assert_eq!(set_none["configured_effort"], "none");
+
+        // Lock-free session write is visible to live status and isolated per session.
+        let (lf_set, _) = execute_subagent_model_lock_free(
+            &sid,
+            &provider,
+            product,
+            &["effort".into(), "xhigh".into()],
+        )
+        .unwrap();
+        assert_eq!(lf_set["session_effort"], "xhigh");
+        assert_eq!(lf_set["model"], pinned_model);
+        let (live_status, _) = execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["status".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_status["session_effort"], "xhigh");
+        assert_eq!(crate::session::Session::read_subagent_effort("other-session"), None);
+
+        // Invalid effort values / arity reject without changing effort or model.
+        assert!(execute_subagent_model_lock_free(
+            &sid, &provider, product, &["effort".into(), "not-a-level".into()],
+        )
+        .is_err());
+        assert!(execute_subagent_model_lock_free(
+            &sid, &provider, product, &["effort".into()],
+        )
+        .is_err());
+        assert!(execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["global".into(), "effort".into(), "nope".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .is_err());
+        assert_eq!(crate::session::Session::read_subagent_effort(&sid).as_deref(), Some("xhigh"));
+        assert_eq!(crate::config::Config::load().agents.swarm_effort.as_deref(), Some("none"));
+
+        // "default" clears ONLY the targeted scope's effort, preserving model and other scope.
+        let (cleared_sess, _) = execute_subagent_model_lock_free(
+            &sid, &provider, product, &["effort".into(), "default".into()],
+        )
+        .unwrap();
+        assert!(cleared_sess["session_effort"].is_null());
+        assert_eq!(cleared_sess["configured_effort"], "none");
+        assert_eq!(cleared_sess["model"], pinned_model);
+
+        let (cleared_glob, _) = execute_for_product(
+            &mut agent,
+            RuntimeCommand::SubagentModel,
+            &["global".into(), "effort".into(), "default".into()],
+            false,
+            Value::Null,
+            product,
+        )
+        .await
+        .unwrap();
+        assert!(cleared_glob["configured_effort"].is_null());
+        assert_eq!(cleared_glob["configured_default"], pinned_default);
+        assert!(crate::config::Config::load().agents.swarm_effort.is_none());
+
+        assert!(!command_mutates_agent_models(RuntimeCommand::SubagentModel, &["effort".into(), "low".into()]));
+        assert!(!command_mutates_agent_models(RuntimeCommand::SubagentModel, &["global".into(), "effort".into(), "low".into()]));
+        Ok(())
+    }
+    .await;
+
+    crate::config::Config::invalidate_cache();
+    if let Some(value) = old_home {
+        crate::env::set_var("RAYU_HOME", value);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
+    if let Some(value) = old_effort_env {
+        crate::env::set_var("RAYU_SWARM_EFFORT", value);
+    }
+    crate::config::Config::invalidate_cache();
+    result.unwrap();
+}
+
 #[path = "runtime_commands_tests/part_02.rs"]
 mod part_02;

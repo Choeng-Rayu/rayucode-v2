@@ -1,23 +1,46 @@
 use super::*;
 
-pub(in crate::server) fn resolve_swarm_spawn_effort(
-    requested_effort: Option<&str>,
+/// Resolve the effective subagent spawn effort: the single highest-priority
+/// configured pin (explicit spawn > chat override > persona > global), falling
+/// back to the target model default when that pin is unsupported (or unset for
+/// Desktop/VS Code with route metadata), never a lower-priority pin.
+pub(in crate::server) fn resolve_subagent_effort_for_model(
+    explicit_effort: Option<&str>,
+    session_effort_override: Option<&str>,
+    persona_effort: Option<&str>,
     configured_swarm_effort: Option<&str>,
+    provider_key: Option<&str>,
+    route_api_method: Option<&str>,
+    model: Option<&str>,
+    product: rayucode_core::product::Product,
 ) -> Option<String> {
-    let clean = |effort: Option<&str>| {
-        effort
-            .map(str::trim)
-            .filter(|effort| !effort.is_empty())
-            .map(str::to_string)
-    };
-    clean(requested_effort)
-        .or_else(|| clean(configured_swarm_effort))
-        .or_else(|| Some(DEFAULT_SWARM_WORKER_EFFORT.to_string()))
+    let requested = [
+        explicit_effort,
+        session_effort_override,
+        persona_effort,
+        configured_swarm_effort,
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty());
+    let (supported, default_effort) = crate::provider::model_route_effort_capabilities(
+        provider_key,
+        route_api_method,
+        model.unwrap_or_default(),
+    );
+    // CLI historically accepts pins on unknown routes and defaults to low.
+    if product == rayucode_core::product::Product::Cli
+        && (supported.is_empty() || requested.is_none())
+    {
+        return Some(requested.unwrap_or("low").to_owned());
+    }
+    requested
+        .and_then(rayucode_provider_core::canonical_reasoning_effort)
+        .filter(|level| supported.iter().any(|candidate| candidate == *level))
+        .map(str::to_owned)
+        .or(default_effort)
 }
-
-/// Reasoning effort for spawned swarm workers when neither the request nor
-/// `agents.swarm_effort` sets one.
-pub(in crate::server) const DEFAULT_SWARM_WORKER_EFFORT: &str = "low";
 
 /// Spawn mode for one swarm spawn. An explicit per-call mode wins, except
 /// `auto`: a model passing `auto` expresses no preference, so the user's

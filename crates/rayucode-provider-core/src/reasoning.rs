@@ -135,6 +135,89 @@ pub fn inferred_reasoning_efforts(
     Vec::new()
 }
 
+/// Compute the selectable wire effort ladder (excluding `swarm*` sentinels) and
+/// default effort for a route. Shared by wire `ModelRouteInfo` enrichment and
+/// subagent spawn effort normalization so both use identical defaults.
+pub fn model_effort_ladder_and_default(
+    provider_hint: &str,
+    model: &str,
+    anthropic_config_default: Option<&str>,
+    openai_config_default: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let efforts: Vec<String> = inferred_reasoning_efforts(Some(provider_hint), Some(model))
+        .into_iter()
+        .filter(|effort| !effort.starts_with("swarm"))
+        .map(str::to_string)
+        .collect();
+
+    let default_effort = if efforts.is_empty() {
+        None
+    } else {
+        let lower_provider = provider_hint.trim().to_ascii_lowercase();
+        let lower_model = model.trim().to_ascii_lowercase();
+
+        let is_rayu = lower_provider.contains("rayu");
+        let is_openrouter_or_compat = lower_provider.contains("openrouter")
+            || lower_provider.contains("deepseek")
+            || lower_provider.contains("copilot")
+            || lower_provider.contains("openai-compatible")
+            || lower_provider.contains("z.ai")
+            || lower_provider == "zai";
+        let is_anthropic = !is_rayu
+            && !is_openrouter_or_compat
+            && (lower_provider.contains("anthropic")
+                || lower_provider.contains("claude")
+                || (lower_provider.is_empty() && lower_model.starts_with("claude-")));
+        let is_openai = !is_rayu
+            && !is_openrouter_or_compat
+            && (lower_provider.contains("openai")
+                || lower_provider.contains("codex")
+                || (lower_provider.is_empty()
+                    && (lower_model.starts_with("gpt-")
+                        || lower_model.starts_with("o1")
+                        || lower_model.starts_with("o3")
+                        || lower_model.starts_with("o4")
+                        || lower_model.starts_with("o5"))));
+
+        let configured = if is_anthropic {
+            anthropic_config_default
+        } else if is_openai {
+            openai_config_default
+        } else {
+            None
+        };
+
+        // DeepSeek thinks at "high" when no level is sent, which is what the CLI
+        // does. The apps always send one, so they start at the same level.
+        let default_order: &[&str] = if is_rayu && lower_model.contains("deepseek") {
+            &["high", "medium"]
+        } else if is_rayu || is_anthropic || is_openai {
+            &["low", "medium"]
+        } else {
+            &["medium", "low"]
+        };
+
+        configured
+            .and_then(|value| {
+                efforts
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(value))
+                    .cloned()
+            })
+            .or_else(|| {
+                default_order.iter().find_map(|target| {
+                    efforts
+                        .iter()
+                        .find(|candidate| candidate.as_str() == *target)
+                        .cloned()
+                })
+            })
+            .or_else(|| efforts.first().cloned())
+    };
+
+    (efforts, default_effort)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +349,26 @@ mod tests {
             inferred_reasoning_efforts(Some("openrouter"), Some("google/gemini-2.5-pro")),
             OPENROUTER_SELECTABLE_EFFORTS
         );
+    }
+
+    #[test]
+    fn shared_ladder_matches_defaults() {
+        let (pro, pro_default) = model_effort_ladder_and_default("openai", "gpt-5-pro", None, None);
+        assert_eq!(pro, vec!["high"]);
+        assert_eq!(pro_default.as_deref(), Some("high"));
+
+        let (gpt, gpt_default) =
+            model_effort_ladder_and_default("openai", "gpt-5.4", None, Some("medium"));
+        assert!(gpt.contains(&"xhigh".to_string()));
+        assert_eq!(gpt_default.as_deref(), Some("medium"));
+
+        let (rayu, rayu_default) = model_effort_ladder_and_default("rayu", "rayu:model", None, None);
+        assert!(!rayu.iter().any(|e| e.starts_with("swarm")));
+        assert_eq!(rayu_default.as_deref(), Some("low"));
+
+        let (none, none_default) =
+            model_effort_ladder_and_default("anthropic", "claude-haiku-4-5", None, None);
+        assert!(none.is_empty());
+        assert_eq!(none_default, None);
     }
 }

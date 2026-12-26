@@ -392,6 +392,7 @@ pub(in crate::tui::app) fn resolve_tui_subagent_model_decision(
         &crate::server::SubagentModelResolutionInput {
             explicit_human_model: None,
             explicit_effort: None,
+            session_effort_override: crate::session::Session::read_subagent_effort(&app.session.id).as_deref(),
             session_swarm_override: session_override.as_deref(),
             legacy_session_subagent_model: legacy_session.as_deref(),
             global_swarm_model: global_swarm_model.as_deref(),

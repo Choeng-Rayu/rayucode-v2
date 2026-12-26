@@ -413,6 +413,9 @@ pub struct SubagentModelResolutionInput<'a> {
     pub explicit_human_model: Option<&'a str>,
     /// Explicit effort override (direct human/SDK only).
     pub explicit_effort: Option<&'a str>,
+    /// Per-session (chat) subagent effort pin; ranks below explicit spawn
+    /// effort and above persona/profile and global effort.
+    pub session_effort_override: Option<&'a str>,
     /// Canonical session swarm override (`agent_model_overrides["swarm"]`).
     pub session_swarm_override: Option<&'a str>,
     /// Legacy session field (`Session.subagent_model`), read as fallback only.
@@ -439,74 +442,25 @@ fn resolve_explicit_user_choice(
     input: &SubagentModelResolutionInput<'_>,
     legacy_conflict: Option<LegacySubagentModelConflict>,
 ) -> anyhow::Result<SubagentModelDecision> {
-    if is_inherit_sentinel(raw) {
-        let inherited = inherit_coordinator_selection(input.coordinator);
-        return Ok(SubagentModelDecision {
-            model: inherited.model,
-            provider_key: inherited.provider_key,
-            route_api_method: inherited.route_api_method,
-            effort: resolve_swarm_spawn_effort(
-                input.explicit_effort,
-                input.configured_swarm_effort,
-            ),
-            profile_name: None,
-            source,
-            fallback_reason: Some(SubagentModelFallbackReason::ExplicitInherit),
-            inherited_parent: true,
-            legacy_conflict,
-        });
-    }
-
-    let (resolved_model, profile_effort, profile_name) =
-        resolve_requested_profile(Some(raw.to_string()), input.profiles)?;
-    let effort = resolve_swarm_spawn_effort(
-        input.explicit_effort.or(profile_effort.as_deref()),
-        input.configured_swarm_effort,
-    );
-
-    let Some(model_str) = resolved_model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-    else {
-        let inherited = inherit_coordinator_selection(input.coordinator);
-        return Ok(SubagentModelDecision {
-            model: inherited.model,
-            provider_key: inherited.provider_key,
-            route_api_method: inherited.route_api_method,
-            effort,
-            profile_name,
-            source,
-            fallback_reason: Some(SubagentModelFallbackReason::ExplicitInherit),
-            inherited_parent: true,
-            legacy_conflict,
-        });
+    let (model, profile_effort, profile_name) = if is_inherit_sentinel(raw) {
+        (None, None, None)
+    } else {
+        resolve_requested_profile(Some(raw.to_string()), input.profiles)?
     };
-
-    if is_inherit_sentinel(&model_str) {
-        let inherited = inherit_coordinator_selection(input.coordinator);
-        return Ok(SubagentModelDecision {
-            model: inherited.model,
-            provider_key: inherited.provider_key,
-            route_api_method: inherited.route_api_method,
-            effort,
-            profile_name,
-            source,
-            fallback_reason: Some(SubagentModelFallbackReason::ExplicitInherit),
-            inherited_parent: true,
-            legacy_conflict,
-        });
-    }
-
-    let selection = selection_for_concrete_model(model_str, input.coordinator);
+    let concrete = clean_opt(model.as_deref()).filter(|value| !is_inherit_sentinel(value));
+    let selection = match concrete {
+        Some(model) => selection_for_concrete_model(model.to_owned(), input.coordinator),
+        None => inherit_coordinator_selection(input.coordinator),
+    };
     Ok(SubagentModelDecision {
         model: selection.model,
         provider_key: selection.provider_key,
         route_api_method: selection.route_api_method,
-        effort,
+        effort: profile_effort,
         profile_name,
         source,
-        fallback_reason: None,
-        inherited_parent: false,
+        fallback_reason: concrete.is_none().then_some(SubagentModelFallbackReason::ExplicitInherit),
+        inherited_parent: concrete.is_none(),
         legacy_conflict,
     })
 }
@@ -520,6 +474,28 @@ fn resolve_explicit_user_choice(
 ///    initiating product/credential catalog (always pinned as a Rayu route).
 /// 5. Fallback to the parent/coordinator route with an explicit fallback reason.
 pub fn resolve_subagent_model_decision(
+    input: &SubagentModelResolutionInput<'_>,
+) -> anyhow::Result<SubagentModelDecision> {
+    let mut decision = resolve_subagent_model_decision_by_model(input)?;
+    // The model resolver already selected the winning profile and its effort.
+    let persona_effort = decision.effort.as_deref();
+    let provider_key = decision.provider_key.as_deref();
+    let route_api_method = decision.route_api_method.as_deref();
+    let effort = super::spawn_policy::resolve_subagent_effort_for_model(
+        input.explicit_effort,
+        input.session_effort_override,
+        persona_effort,
+        input.configured_swarm_effort,
+        provider_key,
+        route_api_method,
+        decision.model.as_deref(),
+        input.coordinator.client_product,
+    );
+    decision.effort = effort;
+    Ok(decision)
+}
+
+fn resolve_subagent_model_decision_by_model(
     input: &SubagentModelResolutionInput<'_>,
 ) -> anyhow::Result<SubagentModelDecision> {
     let canonical_session =
@@ -594,10 +570,7 @@ pub fn resolve_subagent_model_decision(
                         model: Some(bare.to_string()),
                         provider_key: Some(crate::rayu::RAYU_ROUTE_API_METHOD.to_string()),
                         route_api_method: Some(crate::rayu::RAYU_ROUTE_API_METHOD.to_string()),
-                        effort: resolve_swarm_spawn_effort(
-                            input.explicit_effort,
-                            input.configured_swarm_effort,
-                        ),
+                        effort: None,
                         profile_name: None,
                         source: SubagentModelSource::RayuAdminDefault,
                         fallback_reason: None,
@@ -622,7 +595,7 @@ pub fn resolve_subagent_model_decision(
         model: inherited.model,
         provider_key: inherited.provider_key,
         route_api_method: inherited.route_api_method,
-        effort: resolve_swarm_spawn_effort(input.explicit_effort, input.configured_swarm_effort),
+        effort: None,
         profile_name: None,
         source: SubagentModelSource::InheritParent,
         fallback_reason: Some(fallback_reason),
@@ -972,37 +945,15 @@ pub fn resolve_agent_subagent_model_decision(
     explicit_human_model: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> anyhow::Result<SubagentModelDecision> {
-    let config = crate::config::Config::load();
-    let coordinator = CoordinatorSpawnIdentity::from_agent(agent);
     let session = agent.session_for_split();
-    let sidecar = Session::read_agent_model_overrides(&session.id);
-    let synced = Session::swarm_override_is_synced(&session.id);
-    let canonical = sidecar.get("swarm").cloned().or_else(|| {
-        (!synced)
-            .then(|| session.agent_model_overrides.get("swarm").cloned())
-            .flatten()
-    });
-    let legacy = (!synced).then(|| session.subagent_model.clone()).flatten();
-    let profiles = session.effective_agent_profiles();
-    let rayu_admin_default = if coordinator.is_rayu_hosted {
-        hosted_default_subagent_model_for_provider(
-            agent.provider_handle().as_ref(),
-            coordinator.client_product,
-        )
-    } else {
-        HostedDefaultSubagentModel::NotApplicable
-    };
-    resolve_subagent_model_decision(&SubagentModelResolutionInput {
+    resolve_session_choice(
+        session,
+        &session.id,
+        agent.provider_handle().as_ref(),
+        CoordinatorSpawnIdentity::from_agent(agent),
         explicit_human_model,
         explicit_effort,
-        session_swarm_override: canonical.as_deref(),
-        legacy_session_subagent_model: legacy.as_deref(),
-        global_swarm_model: config.agents.swarm_model.as_deref(),
-        configured_swarm_effort: config.agents.swarm_effort.as_deref(),
-        profiles: &profiles,
-        coordinator: &coordinator,
-        rayu_admin_default,
-    })
+    )
 }
 
 /// Resolve a worker decision from a session + provider without needing an
@@ -1015,10 +966,25 @@ pub fn resolve_session_subagent_model_decision(
     explicit_human_model: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> anyhow::Result<SubagentModelDecision> {
+    resolve_session_choice(
+        session,
+        session_id_override.unwrap_or(&session.id),
+        provider,
+        CoordinatorSpawnIdentity::from_session_and_provider(session, provider, client_product),
+        explicit_human_model,
+        explicit_effort,
+    )
+}
+
+fn resolve_session_choice(
+    session: &Session,
+    effective_id: &str,
+    provider: &dyn Provider,
+    coordinator: CoordinatorSpawnIdentity,
+    explicit_human_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> anyhow::Result<SubagentModelDecision> {
     let config = crate::config::Config::load();
-    let effective_id = session_id_override.unwrap_or(&session.id);
-    let coordinator =
-        CoordinatorSpawnIdentity::from_session_and_provider(session, provider, client_product);
     let sidecar = Session::read_agent_model_overrides(effective_id);
     let synced = Session::swarm_override_is_synced(effective_id);
     let canonical = sidecar.get("swarm").cloned().or_else(|| {
@@ -1044,13 +1010,15 @@ pub fn resolve_session_subagent_model_decision(
     };
     let profiles = crate::session::effective_agent_profiles_for(effective_id);
     let rayu_admin_default = if coordinator.is_rayu_hosted {
-        hosted_default_subagent_model_for_provider(provider, client_product)
+        hosted_default_subagent_model_for_provider(provider, coordinator.client_product)
     } else {
         HostedDefaultSubagentModel::NotApplicable
     };
+    let session_effort = Session::read_subagent_effort(effective_id);
     resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model,
         explicit_effort,
+        session_effort_override: session_effort.as_deref(),
         session_swarm_override: canonical.as_deref(),
         legacy_session_subagent_model: legacy.as_deref(),
         global_swarm_model: config.agents.swarm_model.as_deref(),
@@ -1077,6 +1045,7 @@ pub fn resolve_global_subagent_model_decision(
     resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: config.agents.swarm_model.as_deref(),
