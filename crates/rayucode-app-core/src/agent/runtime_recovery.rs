@@ -14,7 +14,7 @@ impl Agent {
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
         self.locked_tools = None;
-        let (compaction_message, compaction_started) = self.request_manual_compaction();
+        let (compaction_message, compaction_started) = self.request_manual_compaction(None);
         self.persist_session_now()?;
         Ok(serde_json::json!({
             "session_id": self.session.id,

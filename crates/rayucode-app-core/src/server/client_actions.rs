@@ -1273,6 +1273,7 @@ pub(super) async fn handle_resume_all_sessions(
 
 pub(super) fn handle_compact(
     id: u64,
+    instructions: Option<String>,
     session_id: &str,
     agent: &Arc<Mutex<Agent>>,
     sessions: &SessionAgents,
@@ -1304,7 +1305,7 @@ pub(super) fn handle_compact(
         if Arc::strong_count(&agent) == 1 {
             return reply(closed.to_string(), false);
         }
-        let (message, success) = agent_guard.request_manual_compaction();
+        let (message, success) = agent_guard.request_manual_compaction(instructions);
         // Sent before the agent is free again, so the end of the compaction
         // can never be reported ahead of its start.
         reply(message, success);

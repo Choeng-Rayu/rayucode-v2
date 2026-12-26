@@ -24,21 +24,29 @@ pub fn summary_tokens(state: &crate::session::StoredCompactionState) -> usize {
 }
 
 impl CompactionManager {
-    /// Summarize the oldest active messages in the background. Returns `false`
-    /// when the runtime takes no new work, e.g. because it is restarting.
+    /// Summarize the first `cutoff` active messages in the background. Returns
+    /// `false` when the runtime takes no new work, e.g. because it is restarting.
     pub(super) fn start_summary(
         &mut self,
-        messages: &[Message],
+        active: &[Message],
+        cutoff: usize,
         provider: Arc<dyn Provider>,
         trigger: &'static str,
+        focus: Option<String>,
     ) -> bool {
+        let focus = self.with_standing_focus(focus);
         // Snapshot messages to summarize (must clone for the async task)
-        let messages = messages.to_vec();
+        let messages = active[..cutoff].to_vec();
         let count = messages.len();
         let existing_summary = self.active_summary.clone();
         self.pending_task = crate::runtime_activity::spawn(async move {
             let start = Instant::now();
-            let summary = generate_compaction_artifact(provider, messages, existing_summary);
+            let summary = generate_compaction_artifact(
+                provider,
+                messages,
+                existing_summary,
+                focus.as_deref(),
+            );
             let result = match tokio::time::timeout(SUMMARY_TIMEOUT, summary).await {
                 Ok(result) => result,
                 Err(_) => Err(anyhow::anyhow!(
@@ -57,6 +65,7 @@ impl CompactionManager {
         });
         let started = self.pending_task.is_some();
         self.pending_cutoff = if started { count } else { 0 };
+        self.pending_total = self.compacted_count + active.len();
         self.pending_trigger = started.then(|| trigger.to_string());
         started
     }

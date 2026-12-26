@@ -13,6 +13,8 @@ pub(in crate::tui::app) struct RemoteCompaction {
     pub(in crate::tui::app) running_since: Option<Instant>,
     /// Context size since the last compaction, until the next usage report.
     pub(in crate::tui::app) context_tokens: Option<u64>,
+    /// The next answer is for `/context all`.
+    pub(in crate::tui::app) show_all_of_context: bool,
 }
 
 impl RemoteCompaction {

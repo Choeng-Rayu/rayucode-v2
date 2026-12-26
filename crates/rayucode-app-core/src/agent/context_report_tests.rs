@@ -54,6 +54,7 @@ fn summary(covers: usize, openai: Option<&str>) -> Option<StoredCompactionState>
         covers_up_to_turn: covers,
         original_turn_count: covers,
         compacted_count: covers,
+        shortened_before: None,
     })
 }
 

@@ -397,7 +397,9 @@ discovery pass only.
 | `searchText(id, query, options?)` | Bounded rooted literal text search |
 | `fileStatus(id, path)` | Read safe rooted file metadata |
 | `setReasoningEffort(id, effort)` | Set the cost/quality dial |
-| `compact(id)` | Schedule transcript compaction to free context |
+| `compact(id, instructions?)` | Schedule transcript compaction to free context |
+| `contextUsage(id)` | What fills the context, and when it is compacted |
+| `autoCompact(id, size?)` | Read or choose when chats on this model are compacted by themselves |
 | `renameSession(id, title?)` | Set a session title, or clear it |
 | `rewindUndo(id)` | Restore what the last `rewind` removed |
 | `cancelSoftInterrupts(id)` | Retract queued soft interrupts |
@@ -455,10 +457,9 @@ asynchronous: the daemon summarizes at the next safe point rather than
 interrupting a turn, so it resolving means the request was accepted, not that
 the transcript has already shrunk. Read the history afterwards for the result.
 
-It is refused below about 10% context usage, on the grounds that there is
-nothing worth compacting yet, and the rejection carries the current usage. So
-treat `invalid_request` here as information for the user rather than an error
-to retry.
+It is refused while the older messages are so short that a summary would not
+save anything, and the rejection says so. So treat `invalid_request` here as
+information for the user rather than an error to retry.
 
 ```ts
 await client.renameSession(id, "nightly refactor");  // omit the title to clear it

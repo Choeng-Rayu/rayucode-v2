@@ -136,10 +136,10 @@ fn clone_split_session_uses_persisted_session_state() {
     );
     parent.compaction = Some(crate::session::StoredCompactionState {
         summary_text: "summary".to_string(),
-        openai_encrypted_content: None,
         covers_up_to_turn: 1,
         original_turn_count: 1,
         compacted_count: 1,
+        ..Default::default()
     });
     parent.save().expect("save parent");
 

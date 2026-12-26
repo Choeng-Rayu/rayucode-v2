@@ -1786,7 +1786,11 @@ impl BridgeState {
             "compact" => {
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::Compact));
-                vec![Outbound::Legacy(json!({"type": "compact", "id": id}))]
+                let mut compact = json!({"type": "compact", "id": id});
+                if let Some(instructions) = request["instructions"].as_str() {
+                    compact["instructions"] = json!(instructions);
+                }
+                vec![Outbound::Legacy(compact)]
             }
             "rename_session" => {
                 let id = self.legacy_id();

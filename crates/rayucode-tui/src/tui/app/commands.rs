@@ -1018,7 +1018,7 @@ pub(super) fn handle_help_command(app: &mut App, trimmed: &str) -> bool {
         .or_else(|| trimmed.strip_prefix("/? "))
     {
         if let Some(help) = app.command_help(topic) {
-            app.push_display_message(DisplayMessage::system(help));
+            app.push_display_message(DisplayMessage::system(help).with_title("Help"));
         } else {
             app.push_display_message(DisplayMessage::error(format!(
                 "Unknown command '{}'. Use /help to list commands.",

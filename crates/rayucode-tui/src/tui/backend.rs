@@ -700,7 +700,7 @@ impl RemoteConnection {
             | Request::SetFeature { id, .. }
             | Request::SetSubagentModel { id, .. }
             | Request::SetContextCap { id, .. }
-            | Request::Compact { id }
+            | Request::Compact { id, .. }
             | Request::ResumeAllSessions { id }
             | Request::PersistSession { id }
             | Request::RefreshModels { id, .. }
@@ -1756,9 +1756,9 @@ impl RemoteConnection {
     }
 
     /// Trigger manual context compaction on the server
-    pub async fn compact(&mut self) -> Result<u64> {
+    pub async fn compact(&mut self, instructions: Option<String>) -> Result<u64> {
         let id = self.next_request_id;
-        let request = Request::Compact { id };
+        let request = Request::Compact { id, instructions };
         self.next_request_id += 1;
         self.send_request(request).await?;
         Ok(id)

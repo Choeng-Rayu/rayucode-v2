@@ -154,7 +154,11 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/plan", "Create a plan-only response as a plan card"),
     RegisteredCommand::public("/improve", "Autonomously improve the repository"),
     RegisteredCommand::public("/refactor", "Run a safe refactor loop"),
-    RegisteredCommand::public("/compact", "Compact context"),
+    RegisteredCommand::public("/compact", "Summarize older messages to free up context"),
+    RegisteredCommand::public(
+        "/autocompact",
+        "Choose when chats on this model compact by themselves",
+    ),
     RegisteredCommand::public("/fix", "Recover when the model cannot continue"),
     RegisteredCommand::public("/voice", "Voice input: speak, then send (Ctrl+Space)"),
     RegisteredCommand::public("/dictate", "Run configured external dictation command"),
@@ -169,7 +173,7 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/activity", "Open Project Activity Dashboard (Alt+N)"),
     RegisteredCommand::public("/bg", "Open Background Tasks & Watchers dashboard"),
     RegisteredCommand::public("/overnight", "Run a supervised overnight coordinator"),
-    RegisteredCommand::public("/context", "Show the full session context snapshot"),
+    RegisteredCommand::public("/context", "Show what fills the context"),
     RegisteredCommand::public(
         "/init",
         "Initialize or refresh RAYU.md (--deep, --refresh, --force, --dry-run, --status)",
@@ -1004,8 +1008,49 @@ impl App {
             );
         }
 
+        if prefix.starts_with("/context ") {
+            let suggestions = vec![
+                (
+                    "/context all".into(),
+                    "Every file, tool and skill in the context",
+                ),
+                (
+                    "/context debug".into(),
+                    "The state of this window, for support",
+                ),
+            ];
+            return self.rank_suggestions(input, suggestions);
+        }
+
+        if prefix.starts_with("/autocompact ") {
+            let limit = self.context_limit;
+            let sizes = [
+                (0, "auto", "The automatic size for this model"),
+                (
+                    111_000,
+                    "100k",
+                    "Early: cheaper, but less stays word for word",
+                ),
+                (222_000, "200k", "Compact at 200,000 tokens"),
+                (333_000, "300k", "Compact at 300,000 tokens"),
+                (555_000, "500k", "Compact at 500,000 tokens"),
+                (
+                    888_000,
+                    "800k",
+                    "Late: more stays word for word, but costs more",
+                ),
+            ];
+            let suggestions = sizes
+                .into_iter()
+                .filter(|(needed, ..)| *needed <= limit)
+                .map(|(_, size, what)| (format!("/autocompact {size}"), what))
+                .collect();
+            return self.rank_suggestions(input, suggestions);
+        }
+
         if prefix.starts_with("/compact ") {
             let suggestions = vec![
+                ("/compact keep".into(), "Say what the summary has to keep"),
                 ("/compact mode".into(), "Show/change compaction mode"),
                 (
                     "/compact mode status".into(),
@@ -1933,6 +1978,8 @@ impl App {
                 | "/refactor"
                 | "/rewind"
                 | "/compact"
+                | "/autocompact"
+                | "/context"
                 | "/compact mode"
                 | "/alignment"
                 | "/latex"

@@ -483,10 +483,7 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         "/redo [path|all]",
         "Re-apply undone file changes",
     ));
-    lines.push(help_entry(
-        "/context",
-        "Show the full session context snapshot",
-    ));
+    lines.push(help_entry("/context [all]", "Show what fills the context"));
     lines.push(help_entry(
         "/skills",
         "Show loaded skills and rayu-endorsed recommendations",
@@ -525,8 +522,12 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     lines.push(Line::from(""));
     lines.push(help_entry("/clear", "Clear conversation and start fresh"));
     lines.push(help_entry(
-        "/compact",
-        "Summarize old messages to free context",
+        "/compact [what to keep]",
+        "Summarize older messages to free up context",
+    ));
+    lines.push(help_entry(
+        "/autocompact [size|auto]",
+        "When chats on this model compact by themselves",
     ));
     lines.push(help_entry(
         "/rewind",

@@ -269,7 +269,11 @@ fn handle_server_event_inner(
             app.session.agent_model_overrides = overrides;
             app.session.subagent_model = snapshot_subagent;
         }
-        app.push_display_message(DisplayMessage::system(message));
+        let compaction = &mut app.remote_compaction;
+        let card = app_mod::conversation_state::context_commands::card_for(
+            compaction, &command, &data, &message,
+        );
+        app.push_display_message(card.unwrap_or_else(|| DisplayMessage::system(message)));
         return true;
     }
 

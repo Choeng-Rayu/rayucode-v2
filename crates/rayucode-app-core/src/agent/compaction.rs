@@ -1,10 +1,20 @@
 use super::*;
 use crate::compaction::CompactionFailure;
+use rayucode_provider_core::model_names::pretty_model_display_name;
 
 /// A finished background summary: applied and saved, or not used and why.
 pub type CompactionOutcome = std::result::Result<CompactionEvent, CompactionFailure>;
 
+/// How long a message waits for the summary of a bigger model. After that the
+/// older messages are dropped, so that the chat can go on.
+const EARLIER_MODEL_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
 impl Agent {
+    /// What the user's instruction files say about every summary.
+    pub(super) fn standing_compact_focus(&self) -> Option<String> {
+        crate::compaction::standing_focus(self.agents_md_snapshot.0.as_deref()?)
+    }
+
     /// Flush an idle session before optional process replacement. Never abandon
     /// a pending compaction or lose a completed summary that has not been polled.
     pub(crate) fn checkpoint_idle_runtime_upgrade(&mut self) -> Result<()> {
@@ -89,7 +99,62 @@ impl Agent {
         }
     }
 
-    pub fn request_manual_compaction(&mut self) -> (String, bool) {
+    /// The chat has just moved from `earlier` to another model.
+    pub(super) fn remember_earlier_model(&self, earlier: Arc<dyn crate::provider::Provider>) {
+        match self.registry.compaction().try_write() {
+            Ok(mut manager) => manager.remember_earlier_model(earlier),
+            Err(_) => logging::warn("Could not remember the earlier model: compaction is busy"),
+        }
+    }
+
+    /// If this chat is too big for its current model, wait for the summary that
+    /// the bigger model it came from writes. The user is told what they wait for.
+    pub(super) async fn summarize_with_earlier_model(
+        &mut self,
+        tell: impl Fn(crate::protocol::ServerEvent),
+    ) {
+        if !self.provider.uses_rayu_compaction() {
+            return;
+        }
+        let compaction = self.registry.compaction();
+        let writer = compaction
+            .write()
+            .await
+            .start_summary_by_earlier_model(self.session.provider_messages());
+        let Some(writer) = writer else { return };
+        let message = format!(
+            "📦 This chat is too big for {}. {} writes a summary first.",
+            pretty_model_display_name(&self.provider.model()),
+            pretty_model_display_name(&writer),
+        );
+        // Nobody has asked for it, so it has no request ID.
+        tell(crate::protocol::ServerEvent::CompactResult {
+            id: 0,
+            message,
+            success: true,
+            outcome_follows: true,
+        });
+        crate::server::live_status::set_compacting(&self.session.id, true);
+        let started = std::time::Instant::now();
+        while !compaction.read().await.summary_is_ready() && started.elapsed() < EARLIER_MODEL_WAIT
+        {
+            // `notified` misses a stop that came before it, so look again.
+            tokio::select! {
+                _ = self.graceful_shutdown.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            if self.is_graceful_shutdown() {
+                compaction.write().await.stop_summary_by_earlier_model();
+                crate::server::live_status::set_compacting(&self.session.id, false);
+                return;
+            }
+        }
+        // The result is applied when the request is built.
+        compaction.write().await.forget_earlier_model();
+    }
+
+    /// `/compact`, with what the user wants the summary to keep, if anything.
+    pub fn request_manual_compaction(&mut self, focus: Option<String>) -> (String, bool) {
         if !self.provider.supports_compaction() {
             return (
                 "Manual compaction is not available for this provider.".to_string(),
@@ -104,7 +169,14 @@ impl Agent {
         match compaction.try_write() {
             Ok(mut manager) => {
                 let stats = manager.stats_with(&messages);
-                let started = manager.force_compact_with(&messages, provider);
+                let asked = match focus.as_deref().map(str::trim) {
+                    None | Some("") => String::new(),
+                    Some(focus) => format!(
+                        " The summary will follow this: {}.",
+                        focus.trim_end_matches('.')
+                    ),
+                };
+                let started = manager.compact_with_focus(&messages, provider, focus);
                 crate::server::live_status::set_compacting(
                     &self.session.id,
                     manager.is_compacting(),
@@ -132,7 +204,7 @@ impl Agent {
                 match started {
                     Ok(()) => (
                         format!(
-                            "📦 **Compacting context** (manual). You can keep working, switch chats or close this window.\n\
+                            "📦 **Compacting context** (manual).{asked} You can keep working, switch chats or close this window.\n\
                             The AI summarizes older messages in the background, which can take a minute, and then works from that summary. It is saved to this chat as soon as it is ready. Your messages stay visible.\n\n\
                             {status_msg}"
                         ),
@@ -393,7 +465,7 @@ impl Agent {
             manager.abandon_pending();
             manager.reset();
             manager.set_context_cap_override(self.session.context_cap);
-            manager.set_budget(self.provider.context_window());
+            manager.set_model(&self.provider.model(), self.provider.context_window());
             if let Some(state) = self.session.compaction.as_ref() {
                 manager.restore_persisted_state_with(state, &provider_messages);
             } else {

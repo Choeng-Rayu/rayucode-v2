@@ -30,15 +30,14 @@ pub use rayucode_compaction_core::{
     CHARS_PER_TOKEN, COMPACTION_SYSTEM_PROMPT, COMPACTION_THRESHOLD, CRITICAL_THRESHOLD,
     CompactionAction, CompactionEvent, CompactionFailure, CompactionStats, DEFAULT_TOKEN_BUDGET,
     EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW, EMERGENCY_IMAGE_MAX_CHARS,
-    EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD, MIN_TURNS_TO_KEEP,
-    OPENAI_COMPACTION_TOKEN_COST, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
-    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
-    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
-    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
-    emergency_strip_large_images, emergency_truncate_large_payloads,
-    emergency_truncate_large_payloads_in_contents, estimate_compaction_tokens,
-    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
-    message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
+    EMERGENCY_TOOL_RESULT_MAX_CHARS, MIN_TURNS_TO_KEEP, OPENAI_COMPACTION_TOKEN_COST,
+    PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP, SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT,
+    SYSTEM_OVERHEAD_TOKENS, Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt,
+    build_emergency_summary_text, compacted_summary_text_block, content_char_count,
+    effective_context_tokens_from_usage, emergency_strip_large_images,
+    emergency_truncate_large_payloads, emergency_truncate_large_payloads_in_contents,
+    estimate_compaction_tokens, is_image_rejection_error, is_request_payload_too_large_error,
+    mean_embedding, message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
     semantic_cache_key, semantic_goal_text, semantic_message_text, strip_compaction_analysis,
     strip_large_images_in_contents, summary_payload_char_count,
 };
@@ -158,6 +157,13 @@ pub struct CompactionManager {
     /// Turn index (relative to uncompacted messages) where pending compaction will cut off
     pending_cutoff: usize,
 
+    /// Messages in the chat when the pending compaction was started.
+    pending_total: usize,
+
+    /// Long tool results in messages before this one are sent shortened. Set by
+    /// a compaction, for the messages it kept.
+    shortened_before: usize,
+
     /// Total turns seen (for tracking)
     total_turns: usize,
 
@@ -174,6 +180,15 @@ pub struct CompactionManager {
 
     /// Per-session ceiling, replacing the global cap when set.
     context_cap_override: Option<usize>,
+
+    /// The model of this chat. The user can choose a size for each model.
+    model: Option<String>,
+
+    /// What every summary has to keep, from the user's instruction files.
+    standing_focus: Option<String>,
+
+    /// The bigger model this chat came from, while it can still be useful.
+    earlier_model: Option<switch::EarlierModel>,
 
     /// Provider-reported input token usage from the latest request.
     /// Used to trigger compaction with real token counts instead of only heuristics.
@@ -231,11 +246,16 @@ impl CompactionManager {
             pending_task: None,
             pending_trigger: None,
             pending_cutoff: 0,
+            pending_total: 0,
+            shortened_before: 0,
             total_turns: 0,
             suppress_compaction_until_new_message: false,
             token_budget: Self::capped_budget(&cfg, DEFAULT_TOKEN_BUDGET),
             model_token_budget: DEFAULT_TOKEN_BUDGET,
             context_cap_override: None,
+            model: None,
+            standing_focus: None,
+            earlier_model: None,
             observed_input_tokens: None,
             last_compaction: None,
             last_failure: None,
@@ -254,6 +274,8 @@ impl CompactionManager {
     pub fn reset(&mut self) {
         *self = Self {
             last_failure: self.last_failure.take(),
+            model: self.model.take(),
+            standing_focus: self.standing_focus.take(),
             ..Self::new()
         };
     }
@@ -261,51 +283,6 @@ impl CompactionManager {
     pub fn with_budget(mut self, budget: usize) -> Self {
         self.set_budget(budget);
         self
-    }
-
-    /// Update the token budget (e.g., when model changes)
-    pub fn set_budget(&mut self, budget: usize) {
-        self.model_token_budget = budget;
-        self.refresh_context_cap();
-    }
-
-    /// Set the per-session context ceiling. `None` or zero restores the global cap.
-    pub fn set_context_cap_override(&mut self, cap: Option<usize>) {
-        self.context_cap_override = cap.filter(|cap| *cap > 0);
-        self.refresh_context_cap();
-    }
-
-    /// Return the session override, not the effective model-limited budget.
-    pub fn context_cap_override(&self) -> Option<usize> {
-        self.context_cap_override
-    }
-
-    fn refresh_context_cap(&mut self) {
-        self.compaction_config.max_context_tokens =
-            crate::config::config().compaction.max_context_tokens;
-        let cap = self
-            .context_cap_override
-            .unwrap_or(self.compaction_config.max_context_tokens);
-        self.token_budget = if cap > 0 {
-            self.model_token_budget.min(cap)
-        } else {
-            self.model_token_budget
-        };
-    }
-
-    /// Apply `[compaction] max_context_tokens` so a large-window model cannot
-    /// push per-turn context past the operator's chosen ceiling.
-    fn capped_budget(cfg: &crate::config::CompactionConfig, budget: usize) -> usize {
-        if cfg.max_context_tokens > 0 {
-            budget.min(cfg.max_context_tokens)
-        } else {
-            budget
-        }
-    }
-
-    /// Get current token budget
-    pub fn token_budget(&self) -> usize {
-        self.token_budget
     }
 
     /// Notify the manager that a message was added.
@@ -404,6 +381,7 @@ impl CompactionManager {
         self.semantic_embed_cache_counter = 0;
         self.total_turns = total_messages;
         self.compacted_count = state.compacted_count.min(total_messages);
+        self.shortened_before = state.shortened_before.unwrap_or(0).min(total_messages);
         self.active_chars
             .reset_pending(total_messages > self.compacted_count);
         self.active_summary = Some(Summary {
@@ -423,12 +401,7 @@ impl CompactionManager {
         all_messages: &[Message],
     ) {
         self.restore_persisted_state(state, all_messages.len());
-        self.active_chars.set_exact(
-            self.active_messages(all_messages)
-                .iter()
-                .map(message_char_count)
-                .sum(),
-        );
+        self.recount_kept_chars(all_messages);
     }
 
     pub fn restore_persisted_stored_state_with(
@@ -437,13 +410,8 @@ impl CompactionManager {
         all_messages: &[crate::session::StoredMessage],
     ) {
         self.restore_persisted_state(state, all_messages.len());
-        let start = self.compacted_count.min(all_messages.len());
-        self.active_chars.set_exact(
-            all_messages[start..]
-                .iter()
-                .map(|message| content_char_count(&message.content))
-                .sum(),
-        );
+        let chars = self.count_kept_chars(all_messages.iter().map(|m| m.content.as_slice()));
+        self.active_chars.set_exact(chars);
     }
 
     /// Export the currently active compacted view for persistence.
@@ -456,6 +424,7 @@ impl CompactionManager {
                 covers_up_to_turn: summary.covers_up_to_turn,
                 original_turn_count: summary.original_turn_count,
                 compacted_count: self.compacted_count,
+                shortened_before: Some(self.shortened_before).filter(|before| *before > 0),
             })
     }
 
@@ -845,10 +814,7 @@ impl CompactionManager {
         if self.active_chars.is_dirty()
             || self.active_messages_count() != self.active_messages(all_messages).len()
         {
-            self.active_messages(all_messages)
-                .iter()
-                .map(message_char_count)
-                .sum()
+            self.count_kept_chars(all_messages.iter().map(|m| m.content.as_slice()))
         } else {
             self.active_chars.value()
         }
@@ -883,6 +849,13 @@ impl CompactionManager {
         estimate.max(observed)
     }
 
+    /// The size that the user has seen until now. The provider's own count is
+    /// exact, also where an estimate is higher.
+    fn shown_token_count_with(&self, all_messages: &[Message]) -> u64 {
+        self.observed_input_tokens
+            .unwrap_or_else(|| self.token_estimate_with(all_messages) as u64)
+    }
+
     /// Best-effort token count without message data (uses only observed tokens)
     pub fn effective_token_count(&self) -> usize {
         let estimate = self.token_estimate();
@@ -913,18 +886,18 @@ impl CompactionManager {
         match self.mode {
             CompactionMode::Reactive => {
                 self.pending_task.is_none()
-                    && (self.context_usage_with(all_messages)
-                        >= self.compaction_config.reactive_threshold
-                        || (self.compaction_config.reactive_threshold_tokens > 0
-                            && self.effective_token_count_with(all_messages)
-                                >= self.compaction_config.reactive_threshold_tokens))
+                    && self.effective_token_count_with(all_messages) >= self.auto_compact_at()
                     && active.len() > RECENT_TURNS_TO_KEEP
             }
             CompactionMode::Proactive => {
-                active.len() > RECENT_TURNS_TO_KEEP && self.should_compact_proactively(all_messages)
+                active.len() > RECENT_TURNS_TO_KEEP
+                    && (self.reached_chosen_size(all_messages)
+                        || self.should_compact_proactively(all_messages))
             }
             CompactionMode::Semantic => {
-                active.len() > RECENT_TURNS_TO_KEEP && self.should_compact_semantic(all_messages)
+                active.len() > RECENT_TURNS_TO_KEEP
+                    && (self.reached_chosen_size(all_messages)
+                        || self.should_compact_semantic(all_messages))
             }
         }
     }
@@ -966,7 +939,7 @@ impl CompactionManager {
             estimated_tokens,
             self.active_summary.is_some(),
         ));
-        self.start_summary(&active[..cutoff], provider, self.mode_trigger_label());
+        self.start_summary(active, cutoff, provider, self.mode_trigger_label(), None);
     }
 
     /// Ensure context fits before an API call.
@@ -981,7 +954,7 @@ impl CompactionManager {
         all_messages: &[Message],
         provider: Arc<dyn Provider>,
     ) -> CompactionAction {
-        self.refresh_context_cap();
+        self.refresh_limits();
         // If we're already critically full, hard-compact synchronously *before*
         // kicking off any background compaction. Starting a background task here
         // would only get aborted by the hard compact (its summary is computed
@@ -1097,7 +1070,7 @@ impl CompactionManager {
         provider: Arc<dyn Provider>,
         pending_wait: std::time::Duration,
     ) -> CompactionAction {
-        self.refresh_context_cap();
+        self.refresh_limits();
         let usage = self.context_usage_with(all_messages);
         if usage >= CRITICAL_THRESHOLD {
             if self.pending_task.is_some() {
@@ -1227,6 +1200,16 @@ impl CompactionManager {
         all_messages: &[Message],
         provider: Arc<dyn Provider>,
     ) -> Result<(), String> {
+        self.compact_with_focus(all_messages, provider, None)
+    }
+
+    /// `/compact <focus>`: the summary has to keep what `focus` asks for.
+    pub fn compact_with_focus(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+        focus: Option<String>,
+    ) -> Result<(), String> {
         if self.pending_task.is_some() {
             return Err("Compaction already in progress".to_string());
         }
@@ -1241,13 +1224,6 @@ impl CompactionManager {
             ));
         }
 
-        if self.context_usage_with(all_messages) < MANUAL_COMPACT_MIN_THRESHOLD {
-            return Err(format!(
-                "Context usage too low ({:.1}%) - nothing to compact",
-                self.context_usage_with(all_messages) * 100.0
-            ));
-        }
-
         let mut cutoff = active.len().saturating_sub(RECENT_TURNS_TO_KEEP);
         if cutoff == 0 {
             return Err("No messages available to compact after keeping recent turns".to_string());
@@ -1257,8 +1233,9 @@ impl CompactionManager {
         if cutoff == 0 {
             return Err("Cannot compact - would split tool call/result pairs".to_string());
         }
+        self.worth_compacting(&active[..cutoff])?;
 
-        if !self.start_summary(&active[..cutoff], provider, "manual") {
+        if !self.start_summary(active, cutoff, provider, "manual", focus) {
             return Err("Rayu is restarting right now - try again in a moment".to_string());
         }
         Ok(())
@@ -1312,23 +1289,15 @@ impl CompactionManager {
                     return;
                 }
 
-                let pre_tokens = self.effective_token_count_with(all_messages) as u64;
-                let compacted_chars: usize = self
-                    .active_messages(all_messages)
-                    .iter()
-                    .take(self.pending_cutoff)
-                    .map(message_char_count)
-                    .sum();
-                let remaining_chars = self
-                    .active_message_chars_with(all_messages)
-                    .saturating_sub(compacted_chars);
+                let pre_tokens = self.shown_token_count_with(all_messages);
+                self.shortened_before = Self::shortened_before_for(self.pending_total);
                 self.adopt_summary(
                     result.summary_text,
                     result.openai_encrypted_content,
                     self.pending_cutoff,
                     all_messages.len(),
                 );
-                self.active_chars.set_exact(remaining_chars);
+                self.recount_kept_chars(all_messages);
                 self.discard_oversized_openai_native_compaction();
                 let post_tokens = self.effective_token_count_with(all_messages) as u64;
                 self.last_compaction = Some(CompactionEvent {
@@ -1431,8 +1400,7 @@ impl CompactionManager {
                     tool_duration_ms: None,
                 });
 
-                // Clone only the active (non-compacted) messages
-                result.extend(active.iter().cloned());
+                result.extend(self.kept_messages(all_messages));
 
                 result
             }
@@ -1569,7 +1537,7 @@ impl CompactionManager {
             ));
         }
 
-        let pre_tokens = self.effective_token_count_with(all_messages) as u64;
+        let pre_tokens = self.shown_token_count_with(all_messages);
         self.log_compaction_state("hard_compact_start", "hard_compact", all_messages);
         let active_char_counts: Vec<usize> = active.iter().map(message_char_count).collect();
         let mut remaining_suffix_chars = vec![0usize; active_char_counts.len() + 1];
@@ -1632,8 +1600,9 @@ impl CompactionManager {
             &active[..cutoff],
         );
 
+        self.shortened_before = Self::shortened_before_for(all_messages.len());
         self.adopt_summary(summary_text, None, cutoff, all_messages.len());
-        self.active_chars.set_exact(remaining_suffix_chars[cutoff]);
+        self.recount_kept_chars(all_messages);
         let post_tokens = self.effective_token_count_with(all_messages) as u64;
         self.last_compaction = Some(CompactionEvent {
             trigger: "hard_compact".to_string(),
@@ -1777,6 +1746,7 @@ async fn generate_compaction_artifact(
     provider: Arc<dyn Provider>,
     messages: Vec<Message>,
     mut existing_summary: Option<Summary>,
+    focus: Option<&str>,
 ) -> Result<CompactionResult> {
     let start = Instant::now();
     if let Some(summary) = existing_summary.as_mut()
@@ -1801,17 +1771,19 @@ async fn generate_compaction_artifact(
         }
     }
 
-    if let Ok(native) = provider
-        .native_compact(
-            &messages,
-            existing_summary
-                .as_ref()
-                .map(|summary| summary.text.as_str()),
-            existing_summary
-                .as_ref()
-                .and_then(|summary| summary.openai_encrypted_content.as_deref()),
-        )
-        .await
+    // A provider's own compaction cannot be told what to keep.
+    if focus.is_none()
+        && let Ok(native) = provider
+            .native_compact(
+                &messages,
+                existing_summary
+                    .as_ref()
+                    .map(|summary| summary.text.as_str()),
+                existing_summary
+                    .as_ref()
+                    .and_then(|summary| summary.openai_encrypted_content.as_deref()),
+            )
+            .await
     {
         if let Some(usage) = native.usage {
             crate::telemetry::record_simple_completion_usage(
@@ -1840,7 +1812,13 @@ async fn generate_compaction_artifact(
     }
 
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
-    let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
+    let request = focus::request(focus);
+    let mut prompt = build_compaction_prompt(
+        &messages,
+        existing_summary.as_ref(),
+        max_prompt_chars.saturating_sub(request.len()),
+    );
+    prompt.push_str(&request);
 
     // Generate summary using simple completion with strict plain-text-only system prompt
     let (summary, usage) = provider
@@ -1909,10 +1887,28 @@ fn looks_like_refusal(text: &str) -> bool {
     }
 }
 
+#[path = "compaction_focus.rs"]
+mod focus;
+pub use focus::standing_focus;
+
+#[path = "compaction_kept.rs"]
+mod kept;
+pub use kept::sent_char_count;
+
+#[path = "compaction_limits.rs"]
+mod limits;
+pub use limits::{
+    AutoCompactChoice, MIN_AUTO_COMPACT, PriceStep, auto_compact_at, automatic_size, model_key,
+    parse_auto_compact, price_step, sizes_to_offer,
+};
+
 #[path = "compaction_pending.rs"]
 mod pending;
 use pending::CONVERSATION_CHANGED;
 pub use pending::{summarized_messages, summary_tokens};
+
+#[path = "compaction_switch.rs"]
+mod switch;
 
 #[path = "compaction_transfer.rs"]
 mod transfer;

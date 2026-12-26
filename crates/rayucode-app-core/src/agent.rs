@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod cache_monitor_tests;
 mod compaction;
+pub(crate) mod context_usage;
 mod conversation_reset;
 mod environment;
 mod idle_hibernation;
@@ -250,6 +251,9 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        if let Ok(mut manager) = self.registry.compaction().try_write() {
+            manager.set_standing_focus(self.standing_compact_focus());
+        }
         self.prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);
         self.compaction_reinject_cache = None;
         self.refresh_prompt_skills_snapshot();
@@ -591,8 +595,8 @@ impl Agent {
         };
         manager.reset();
         manager.set_context_cap_override(self.session.context_cap);
-        let budget = self.provider.context_window();
-        manager.set_budget(budget);
+        manager.set_model(&self.provider.model(), self.provider.context_window());
+        manager.set_standing_focus(self.standing_compact_focus());
         if let Some(state) = self.session.compaction.as_ref() {
             manager.restore_persisted_stored_state_with(state, &self.session.messages);
         } else {
@@ -871,12 +875,13 @@ impl Agent {
             covers_up_to_turn: compacted_count,
             original_turn_count: compacted_count,
             compacted_count,
+            shortened_before: None,
         };
 
         self.session.compaction = Some(state.clone());
         let mut post_tokens = None;
         if let Ok(mut manager) = compaction.try_write() {
-            manager.set_budget(self.provider.context_window());
+            manager.set_model(&self.provider.model(), self.provider.context_window());
             manager.restore_persisted_stored_state_with(&state, &self.session.messages);
             post_tokens =
                 Some(manager.token_estimate_with(self.session.provider_messages()) as u64);
