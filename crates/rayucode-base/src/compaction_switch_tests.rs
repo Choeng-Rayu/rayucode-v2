@@ -139,3 +139,21 @@ async fn a_summary_that_the_bigger_model_already_writes_is_waited_for() {
     let state = manager.persisted_state().unwrap();
     assert_eq!(state.summary_text, "summary by big");
 }
+
+/// A smaller model, and then `/compact` before the next message.
+#[tokio::test]
+async fn compact_by_hand_is_also_written_by_the_model_that_can_read_the_chat() {
+    let _lock = crate::storage::lock_test_env();
+    let small = || Arc::new(Model("small", 16_000));
+    for (window, writer) in [(16_000, "summary by big"), (90_000, "summary by small")] {
+        let (mut manager, messages) = chat_of(4_000, window);
+        manager.remember_earlier_model(big());
+        manager.force_compact_with(&messages, small()).unwrap();
+        while !manager.summary_is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        manager.check_and_apply_compaction_with(&messages);
+        let state = manager.persisted_state().unwrap();
+        assert_eq!(state.summary_text, writer);
+    }
+}

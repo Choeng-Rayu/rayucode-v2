@@ -1240,6 +1240,7 @@ impl CompactionManager {
         }
         self.worth_compacting(active, cutoff)?;
 
+        let provider = self.summary_writer(all_messages, provider);
         if !self.start_summary(active, cutoff, provider, "manual", focus) {
             return Err("Rayu is restarting right now - try again in a moment".to_string());
         }

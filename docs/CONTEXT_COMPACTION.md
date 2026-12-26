@@ -111,8 +111,9 @@ The chat stays the same, and the limit of the new model counts from then on.
 
 If the chat is too big for the new model, that model could not even read it to
 write a summary. So the model it came from writes the summary, as soon as you send
-the next message. Looking through the models costs nothing. If the earlier model
-cannot write it, the oldest messages are dropped, so that the chat can go on.
+the next message or type `/compact`. Looking through the models costs nothing. If
+the earlier model cannot write it, the oldest messages are dropped, so that the
+chat can go on.
 
 ## For clients
 

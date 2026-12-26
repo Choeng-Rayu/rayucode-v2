@@ -24,13 +24,27 @@ impl CompactionManager {
         self.earlier_model = (biggest.window > self.model_token_budget).then_some(biggest);
     }
 
+    /// The earlier model, if the chat does not fit into the current one.
+    fn model_that_can_read(&self, all_messages: &[Message]) -> Option<Arc<dyn Provider>> {
+        let earlier = self.earlier_model.as_ref()?;
+        (self.context_usage_with(all_messages) >= CRITICAL_THRESHOLD)
+            .then(|| Arc::clone(&earlier.provider))
+    }
+
+    /// Who writes the summary for `/compact`. The current model would only get
+    /// a part of a chat that is too long for it.
+    pub(super) fn summary_writer(
+        &self,
+        all_messages: &[Message],
+        current: Arc<dyn Provider>,
+    ) -> Arc<dyn Provider> {
+        self.model_that_can_read(all_messages).unwrap_or(current)
+    }
+
     /// Let the earlier model write the summary if the chat does not fit into
     /// the current one. Returns the name of the model that writes it.
     pub fn start_summary_by_earlier_model(&mut self, all_messages: &[Message]) -> Option<String> {
-        let provider = Arc::clone(&self.earlier_model.as_ref()?.provider);
-        if self.context_usage_with(all_messages) < CRITICAL_THRESHOLD {
-            return None;
-        }
+        let provider = self.model_that_can_read(all_messages)?;
         let name = provider.model();
         // It was already writing one when the chat moved to the smaller model.
         if self.pending_task.is_some() {
