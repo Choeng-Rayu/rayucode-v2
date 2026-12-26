@@ -7,7 +7,7 @@ use crate::agent::Agent;
 use crate::agent::context_usage::token_breakdown;
 use crate::compaction::{AutoCompactChoice, parse_auto_compact};
 use crate::config::Config;
-use crate::context_usage::{AutoCompact, ContextUsage, EarlierChat, short_tokens};
+use crate::context_usage::{ContextUsage, EarlierChat, short_tokens};
 use crate::provider::Provider;
 use anyhow::{Result, anyhow, bail};
 use rayucode_harness_api::RuntimeCommand;
@@ -53,6 +53,9 @@ pub(super) async fn execute(
     if let Some(provider) = provider {
         usage.model = provider.model();
         usage.window = provider.context_window() as u64;
+        if let Some(auto) = &mut usage.auto_compact {
+            auto.listed_price_step = provider.price_step_tokens();
+        }
     }
     if command == RuntimeCommand::Autocompact {
         let changed = choose(&usage, args)?;
@@ -91,7 +94,7 @@ pub(super) async fn execute_with(
 
 fn refresh_limit(usage: &mut ContextUsage) {
     if let Some(auto) = &mut usage.auto_compact {
-        *auto = AutoCompact::of(&usage.model, usage.window as usize, auto.cap);
+        auto.refresh(&usage.model, usage.window as usize);
     }
 }
 

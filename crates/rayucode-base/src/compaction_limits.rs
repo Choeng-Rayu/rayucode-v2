@@ -34,20 +34,31 @@ pub fn model_key(model: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PriceStep {
     pub above: usize,
-    /// The automatic size. The chat still grows while the summary is written.
+    /// The automatic size.
     pub compact_at: usize,
 }
 
-/// Taken from the price pages of OpenAI, Google, xAI, Anthropic and MiniMax,
-/// 2026-12-27. Names can have the prefix of a cloud, like `us.anthropic.`.
-pub fn price_step(model: &str, window: usize) -> Option<PriceStep> {
+/// `listed` is what the provider's own model list says, see
+/// [`Provider::price_step_tokens`](crate::provider::Provider::price_step_tokens).
+/// It decides, because only that list knows every model.
+pub fn price_step(model: &str, window: usize, listed: Option<usize>) -> Option<PriceStep> {
+    let above = listed.or_else(|| known_price_step(model, window))?;
+    // 90%, to the next 5k. The chat still grows while the summary is written.
+    let compact_at = (above * 9 / 10 + 2_500) / 5_000 * 5_000;
+    (window > above && compact_at >= MIN_AUTO_COMPACT).then_some(PriceStep { above, compact_at })
+}
+
+/// For a gateway that does not say it yet. Taken from the price pages of OpenAI,
+/// Google, xAI, Anthropic and MiniMax, 2026-12-27. Names can have the prefix of a
+/// cloud, like `us.anthropic.`.
+fn known_price_step(model: &str, window: usize) -> Option<usize> {
     let key = model_key(model);
     let name = key.rsplit('/').next().unwrap_or(&key);
     let is = |family: &str| {
         name.strip_prefix(family)
             .or_else(|| name.split_once(&format!(".{family}")).map(|(_, rest)| rest))
     };
-    let (above, compact_at) = if let Some(rest) = is("gpt-") {
+    let above = if let Some(rest) = is("gpt-") {
         let number = rest
             .split(|c: char| !c.is_ascii_digit() && c != '.')
             .next()?;
@@ -58,26 +69,22 @@ pub fn price_step(model: &str, window: usize) -> Option<PriceStep> {
         if version < 5.4 || window < 900_000 {
             return None;
         }
-        (272_000, 245_000)
+        272_000
     } else if is("gemini-3").is_some_and(|rest| rest.contains("-pro")) || is("grok-4").is_some() {
-        (200_000, 180_000)
+        200_000
     } else if is("claude-haiku-5").is_some() {
-        (100_000, 90_000)
+        100_000
     } else if is("minimax-m3") == Some("") {
-        (512_000, 460_000)
+        512_000
     } else {
         return None;
     };
-    (window > above).then_some(PriceStep { above, compact_at })
+    Some(above)
 }
 
-/// The size for a model when the user has not chosen one.
-pub fn automatic_size(
-    cfg: &CompactionConfig,
-    model: Option<&str>,
-    window: usize,
-    budget: usize,
-) -> usize {
+/// The size for a model when the user has not chosen one. `budget` is what the
+/// user allows of its window.
+pub fn automatic_size(cfg: &CompactionConfig, step: Option<PriceStep>, budget: usize) -> usize {
     let share = (budget as f64 * f64::from(cfg.reactive_threshold)) as usize;
     let size = match cfg.reactive_threshold_tokens {
         0 => share,
@@ -85,7 +92,7 @@ pub fn automatic_size(
     };
     // Whoever changed the limit of all models has decided this already.
     let default = CompactionConfig::default().reactive_threshold_tokens;
-    match model.and_then(|model| price_step(model, window)) {
+    match step {
         Some(step) if cfg.reactive_threshold_tokens == default => size.min(step.compact_at),
         _ => size,
     }
@@ -97,14 +104,13 @@ fn chosen_size(cfg: &CompactionConfig, model: Option<&str>, budget: usize) -> Op
 }
 
 /// Tokens in the context at which a chat on this model is compacted by itself.
-/// `window` is what the model takes, `budget` what the user allows of it.
 pub fn auto_compact_at(
     cfg: &CompactionConfig,
     model: Option<&str>,
-    window: usize,
+    step: Option<PriceStep>,
     budget: usize,
 ) -> usize {
-    chosen_size(cfg, model, budget).unwrap_or_else(|| automatic_size(cfg, model, window, budget))
+    chosen_size(cfg, model, budget).unwrap_or_else(|| automatic_size(cfg, step, budget))
 }
 
 /// What the user asked for with `/autocompact <size>`.
@@ -166,8 +172,25 @@ impl CompactionManager {
 
     /// The chat uses this model from now on.
     pub fn set_model(&mut self, model: &str, window: usize) {
+        self.set_listed_model(model, window, None);
+    }
+
+    /// The same, with what the provider's model list says about its price.
+    pub fn set_listed_model(&mut self, model: &str, window: usize, price_step: Option<usize>) {
         self.model = Some(model.to_string());
+        self.listed_price_step = price_step;
         self.set_budget(window);
+    }
+
+    /// The chat uses the current model of this provider from now on.
+    pub fn use_model_of(&mut self, provider: &dyn crate::provider::Provider) {
+        let (window, price_step) = (provider.context_window(), provider.price_step_tokens());
+        self.set_listed_model(&provider.model(), window, price_step);
+    }
+
+    fn price_step(&self) -> Option<PriceStep> {
+        let model = self.model.as_deref()?;
+        price_step(model, self.model_token_budget, self.listed_price_step)
     }
 
     /// Set the per-session context ceiling. `None` or zero restores the global cap.
@@ -216,7 +239,7 @@ impl CompactionManager {
         let (cfg, model) = (&self.compaction_config, self.model.as_deref());
         match self.mode {
             crate::config::CompactionMode::Reactive => {
-                auto_compact_at(cfg, model, self.model_token_budget, self.token_budget)
+                auto_compact_at(cfg, model, self.price_step(), self.token_budget)
             }
             // They look ahead and usually start earlier. This is the latest.
             _ => chosen_size(cfg, model, self.token_budget)
@@ -230,10 +253,10 @@ impl CompactionManager {
         let model = self.model.as_deref();
         crate::context_usage::AutoCompact {
             at: self.auto_compact_at() as u64,
-            automatic: automatic_size(cfg, model, self.model_token_budget, budget) as u64,
+            automatic: automatic_size(cfg, self.price_step(), budget) as u64,
             chosen: chosen_size(cfg, model, budget).is_some(),
-            price_step: model
-                .and_then(|model| price_step(model, self.model_token_budget))
+            price_step: self
+                .price_step()
                 .filter(|step| step.above < budget)
                 .map(|step| step.above as u64),
             sizes: sizes_to_offer(budget)
@@ -241,6 +264,7 @@ impl CompactionManager {
                 .map(|size| size as u64)
                 .collect(),
             cap: self.context_cap_override,
+            listed_price_step: self.listed_price_step,
         }
     }
 

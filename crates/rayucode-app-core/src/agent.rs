@@ -596,7 +596,7 @@ impl Agent {
         };
         manager.reset();
         manager.set_context_cap_override(self.session.context_cap);
-        manager.set_model(&self.provider.model(), self.provider.context_window());
+        manager.use_model_of(self.provider.as_ref());
         manager.set_standing_focus(self.standing_compact_focus());
         if let Some(state) = self.session.compaction.as_ref() {
             manager.restore_persisted_stored_state_with(state, &self.session.messages);
@@ -882,7 +882,7 @@ impl Agent {
         self.session.compaction = Some(state.clone());
         let mut post_tokens = None;
         if let Ok(mut manager) = compaction.try_write() {
-            manager.set_model(&self.provider.model(), self.provider.context_window());
+            manager.use_model_of(self.provider.as_ref());
             manager.restore_persisted_stored_state_with(&state, &self.session.messages);
             post_tokens =
                 Some(manager.token_estimate_with(self.session.provider_messages()) as u64);

@@ -57,6 +57,9 @@ pub struct RayuCatalogModel {
     pub max_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// From how many input tokens on the maker charges more. The admin fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_step_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_multiplier: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +172,7 @@ fn model_from_entry(
     let context_window = entry.context_window.filter(|window| *window > 0);
     let max_input_tokens = entry.max_input_tokens.filter(|tokens| *tokens > 0);
     let max_output_tokens = entry.max_output_tokens.filter(|tokens| *tokens > 0);
+    let price_step_tokens = entry.price_step_tokens.filter(|tokens| *tokens > 0);
     let credit_multiplier = entry
         .credit_multiplier
         .filter(|mult| mult.is_finite() && *mult >= 0.0);
@@ -180,6 +184,7 @@ fn model_from_entry(
         context_window,
         max_input_tokens,
         max_output_tokens,
+        price_step_tokens,
         credit_multiplier,
         discount_percent,
         supports_reasoning: entry.supports_reasoning,
@@ -317,6 +322,7 @@ pub(crate) fn parse_gateway_models(body: &str) -> Result<ParsedGatewayModels> {
             context_window: optional_window(item.get("contextWindow")),
             max_input_tokens: optional_window(item.get("maxInputTokens")),
             max_output_tokens: optional_positive_u32(item.get("maxOutputTokens")),
+            price_step_tokens: optional_window(item.get("priceStepTokens")),
             credit_multiplier: optional_non_negative_f64(item.get("creditMultiplier")),
             discount_percent: optional_discount_percent(
                 item.get("discountPercent").and_then(|v| v.as_f64()),

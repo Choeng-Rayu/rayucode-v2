@@ -899,6 +899,7 @@ fn catalog_model(id: &str, usable: bool) -> rayucode_provider_rayu_runtime::Rayu
         context_window: Some(128_000),
         max_input_tokens: None,
         max_output_tokens: Some(8_192),
+        price_step_tokens: None,
         credit_multiplier: None,
         discount_percent: None,
         supports_reasoning: None,

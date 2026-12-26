@@ -1315,7 +1315,7 @@ async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keep
     let test = test_env();
     test.env.set("RAYU_API_KEY", "rayu_sk_live_limits_test");
     let models_body = r#"{"object":"list","data":[
-        {"id":"gpt-5-hosted","object":"model","owned_by":"rayu","label":"GPT-5 Hosted","contextWindow":400000,"maxInputTokens":272000,"maxOutputTokens":96000,"supportsReasoning":true,"supportsImage":true,"supportsTools":true}
+        {"id":"gpt-5-hosted","object":"model","owned_by":"rayu","label":"GPT-5 Hosted","contextWindow":400000,"maxInputTokens":272000,"maxOutputTokens":96000,"priceStepTokens":128000,"supportsReasoning":true,"supportsImage":true,"supportsTools":true}
     ]}"#
         .to_string();
     let (address, server) = spawn_mock(vec![
@@ -1331,6 +1331,8 @@ async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keep
 
     // Auto-compaction window follows admin maxInputTokens (272k), not 400k total.
     assert_eq!(provider.context_window(), 272_000);
+    assert_eq!(provider.price_step_tokens(), Some(128_000));
+    assert_eq!(provider.fork().price_step_tokens(), Some(128_000));
     // Model picker keeps the advertised contextWindow label (400K ctx).
     let route = provider
         .model_routes()

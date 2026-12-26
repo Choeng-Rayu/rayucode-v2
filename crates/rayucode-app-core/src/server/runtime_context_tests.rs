@@ -6,7 +6,8 @@ use crate::message::{ContentBlock, Message, Role, ToolDefinition};
 use crate::provider::{EventStream, Provider};
 use crate::session::StoredTokenUsage;
 
-/// A model with this name and window. Counting must never ask the AI.
+/// A model with this name and window. Counting must never ask the AI. Only the
+/// model list knows from when on `nova-9` costs more.
 struct Model(&'static str, usize);
 
 #[async_trait::async_trait]
@@ -28,6 +29,9 @@ impl Provider for Model {
     }
     fn context_window(&self) -> usize {
         self.1
+    }
+    fn price_step_tokens(&self) -> Option<usize> {
+        (self.0 == "nova-9").then_some(200_000)
     }
     fn supports_compaction(&self) -> bool {
         true
@@ -179,6 +183,34 @@ async fn a_size_is_kept_for_its_model_only() {
     for wrong in ["big", "10k", "300k please"] {
         assert!(run(&mut opus, auto, &[wrong]).await.is_err(), "{wrong}");
     }
+}
+
+#[tokio::test]
+async fn a_model_costs_more_from_where_the_model_list_says() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = Home::new();
+    let nova =
+        "at 180k of 1M tokens (18%), the automatic size, because above 200k this model costs more.";
+    let mut agent = chat(Model("nova-9", 1_000_000), 55_000);
+    let auto = RuntimeCommand::Autocompact;
+    let (data, text) = run(&mut agent, auto, &[]).await.unwrap();
+    assert!(text.contains(nova), "{text}");
+    assert_eq!(usage(&data).auto_compact.unwrap().price_step, Some(200_000));
+
+    // The same while the AI works, and for a model chosen for the next turn.
+    let id = agent.session_id().to_string();
+    let agent = Arc::new(Mutex::new(agent));
+    let turn = agent.lock().await;
+    turn.note_context_usage_for_tests();
+    let (_, text) = execute(&agent, &id, None, auto, &[]).await.unwrap();
+    assert!(text.contains(nova), "{text}");
+    let next: Arc<dyn Provider> = Arc::new(Model("claude-opus-5.5", 1_000_000));
+    let (_, text) = execute(&agent, &id, Some(next), auto, &[]).await.unwrap();
+    assert!(
+        text.contains("at 400k of 1M tokens (40%), the automatic size."),
+        "{text}"
+    );
+    drop(turn);
 }
 
 #[tokio::test]

@@ -184,6 +184,9 @@ pub struct CompactionManager {
     /// The model of this chat. The user can choose a size for each model.
     model: Option<String>,
 
+    /// From which size on that model costs more, if the provider's list says so.
+    listed_price_step: Option<usize>,
+
     /// What every summary has to keep, from the user's instruction files.
     standing_focus: Option<String>,
 
@@ -254,6 +257,7 @@ impl CompactionManager {
             model_token_budget: DEFAULT_TOKEN_BUDGET,
             context_cap_override: None,
             model: None,
+            listed_price_step: None,
             standing_focus: None,
             earlier_model: None,
             observed_input_tokens: None,

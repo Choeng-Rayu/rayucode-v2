@@ -572,6 +572,12 @@ pub trait Provider: Send + Sync {
             .unwrap_or(DEFAULT_CONTEXT_LIMIT)
     }
 
+    /// From how many input tokens on a request to the current model costs more, if
+    /// the provider's own model list says so.
+    fn price_step_tokens(&self) -> Option<usize> {
+        None
+    }
+
     /// Create a new provider instance with independent mutable state.
     fn fork(&self) -> Arc<dyn Provider>;
 
