@@ -80,6 +80,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d1 = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: Some("profile:fast-coder"),
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: Some("rayu:session-d"),
         legacy_session_subagent_model: Some("rayu:legacy-x"),
         global_swarm_model: Some("rayu:global-c"),
@@ -108,6 +109,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d2a = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: Some("rayu:session-d"),
         legacy_session_subagent_model: Some("rayu:legacy-x"),
         global_swarm_model: Some("rayu:global-c"),
@@ -126,6 +128,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d2_inherit = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: Some("inherit"),
         legacy_session_subagent_model: None,
         global_swarm_model: Some("rayu:global-c"),
@@ -148,6 +151,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d2b = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: Some("rayu:legacy-x"),
         global_swarm_model: Some("rayu:global-c"),
@@ -166,6 +170,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d3 = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: Some("rayu:global-c"),
@@ -183,6 +188,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d4 = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: None,
@@ -207,6 +213,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d5_cold = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: None,
@@ -228,6 +235,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d5_unset = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: None,
@@ -254,6 +262,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let d5_ext = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: None,
         legacy_session_subagent_model: None,
         global_swarm_model: None,
@@ -276,6 +285,7 @@ fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
     let missing_err = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: None,
         session_swarm_override: Some("profile:does-not-exist"),
         legacy_session_subagent_model: None,
         global_swarm_model: None,

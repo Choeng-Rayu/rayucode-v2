@@ -231,17 +231,12 @@ use visible_spawn::{
     validate_agent_spawn_working_dir,
 };
 
-/// Resolve the reasoning effort for a spawned swarm worker (#1165).
-///
-/// The swarm tool no longer lets agents choose worker effort, so
-/// `requested_effort` only arrives from direct protocol clients (SDK). It wins
-/// when present, then the user's `agents.swarm_effort` config pin, and
-/// otherwise workers run at [`DEFAULT_SWARM_WORKER_EFFORT`].
+/// Resolve worker effort against the selected route after model and role selection.
 #[path = "spawn_policy.rs"]
-mod spawn_policy;
+pub(in crate::server) mod spawn_policy;
 use spawn_policy::inherit_coordinator_selection;
 pub use spawn_policy::{is_clear_default_sentinel, is_inherit_sentinel};
-pub(super) use spawn_policy::{resolve_swarm_spawn_effort, resolve_swarm_spawn_mode};
+pub(super) use spawn_policy::resolve_swarm_spawn_mode;
 #[expect(
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
@@ -504,6 +499,7 @@ async fn spawn_swarm_agent_with_policy(
     let decision = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: effective_requested_model.as_deref(),
         explicit_effort: effective_requested_effort.as_deref(),
+        session_effort_override: crate::session::Session::read_subagent_effort(req_session_id).as_deref(),
         session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
         legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
         global_swarm_model: agents_config.swarm_model.as_deref(),
@@ -1295,6 +1291,7 @@ pub(super) async fn handle_comm_list_models(
     let effective_worker_model = resolve_subagent_model_decision(&SubagentModelResolutionInput {
         explicit_human_model: None,
         explicit_effort: None,
+        session_effort_override: crate::session::Session::read_subagent_effort(req_session_id).as_deref(),
         session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
         legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
         global_swarm_model: config.agents.swarm_model.as_deref(),

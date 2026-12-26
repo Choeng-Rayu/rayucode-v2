@@ -29,6 +29,14 @@ fn swarm_sync_marker_path(id: &str) -> Result<std::path::PathBuf> {
     Ok(path(id)?.with_file_name(format!("{id}.swarm-model.synced")))
 }
 
+static SUBAGENT_EFFORT_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Per-session subagent reasoning effort pin, stored beside the agent-model
+/// sidecar so lock-free commands never rewrite the transcript snapshot.
+fn subagent_effort_path(id: &str) -> Result<std::path::PathBuf> {
+    Ok(path(id)?.with_file_name(format!("{id}.subagent-effort.meta")))
+}
+
 /// Read saved overrides. Unreadable metadata degrades to "no override" with a
 /// warning, so a damaged preference never blocks transcript load or save.
 fn read_saved(path: &std::path::Path) -> Option<AgentModelOverrides> {
@@ -154,6 +162,40 @@ impl Session {
         }
         self.agent_model_overrides = overrides;
         Ok(())
+    }
+
+    /// Read a session's saved subagent effort override from its sidecar.
+    pub fn read_subagent_effort(id: &str) -> Option<String> {
+        let path = subagent_effort_path(id).ok()?;
+        if !path.exists() {
+            return None;
+        }
+        match crate::storage::read_json::<Option<String>>(&path) {
+            Ok(saved) => saved
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            Err(err) => {
+                crate::logging::warn(&format!(
+                    "Ignoring unreadable session subagent effort at {}: {err}",
+                    path.display()
+                ));
+                None
+            }
+        }
+    }
+
+    /// Persist (or clear with None) a session's subagent effort override without
+    /// taking the live Agent lock or touching model overrides.
+    pub fn set_subagent_effort_for(id: &str, effort: Option<String>) -> Result<()> {
+        let _guard = SUBAGENT_EFFORT_UPDATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let clean = effort
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        crate::storage::write_json(&subagent_effort_path(id)?, &clean)
     }
 
     /// Resolve session > global. "inherit" remains explicit for downstream
@@ -345,6 +387,28 @@ mod tests {
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn subagent_effort_sidecar_isolated_and_validates_session_id() {
+        with_temp_home(|_| {
+            assert_eq!(Session::read_subagent_effort("sess_effort_a"), None);
+            Session::set_subagent_effort_for("sess_effort_a", Some(" high ".into())).unwrap();
+            assert_eq!(
+                Session::read_subagent_effort("sess_effort_a").as_deref(),
+                Some("high")
+            );
+            assert_eq!(Session::read_subagent_effort("sess_effort_b"), None);
+            assert!(!Session::swarm_override_is_synced("sess_effort_a"));
+
+            Session::set_subagent_effort_for("sess_effort_a", None).unwrap();
+            assert_eq!(Session::read_subagent_effort("sess_effort_a"), None);
+
+            assert!(Session::set_subagent_effort_for("../escape", Some("low".into())).is_err());
+            assert!(Session::set_subagent_effort_for("", Some("low".into())).is_err());
+            assert!(Session::set_subagent_effort_for("a/b", Some("low".into())).is_err());
+            assert_eq!(Session::read_subagent_effort("../escape"), None);
+        });
     }
 
     #[test]

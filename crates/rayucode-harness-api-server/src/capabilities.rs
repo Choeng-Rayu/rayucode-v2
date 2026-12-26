@@ -515,91 +515,12 @@ fn live_feature_flags() -> Vec<FeatureFlagDescriptor> {
 /// Populate `supported_efforts` (minus TUI-only `swarm*` sentinels), `default_effort`,
 /// and `context_window` on a `ModelRouteInfo` using the shared Rust provider metadata.
 pub fn enrich_model_route(route: &mut ModelRouteInfo) {
-    let provider_hint =
-        if route.provider.trim().is_empty() || route.provider.trim().eq_ignore_ascii_case("auto") {
-            if route.api_method.trim().is_empty() {
-                route.provider.as_str()
-            } else {
-                route.api_method.as_str()
-            }
-        } else {
-            route.provider.as_str()
-        };
-
-    let efforts: Vec<String> = rayucode_provider_core::inferred_reasoning_efforts(
-        Some(provider_hint),
-        Some(route.model.as_str()),
-    )
-    .into_iter()
-    .filter(|effort| !effort.starts_with("swarm"))
-    .map(str::to_string)
-    .collect();
-
-    let default_effort = if efforts.is_empty() {
-        None
-    } else {
-        let cfg = rayucode_base::config::config();
-        let lower_provider = provider_hint.trim().to_ascii_lowercase();
-        let lower_model = route.model.trim().to_ascii_lowercase();
-
-        let is_rayu = lower_provider.contains("rayu");
-        let is_openrouter_or_compat = lower_provider.contains("openrouter")
-            || lower_provider.contains("deepseek")
-            || lower_provider.contains("copilot")
-            || lower_provider.contains("openai-compatible")
-            || lower_provider.contains("z.ai")
-            || lower_provider == "zai";
-        let is_anthropic = !is_rayu
-            && !is_openrouter_or_compat
-            && (lower_provider.contains("anthropic")
-                || lower_provider.contains("claude")
-                || (lower_provider.is_empty() && lower_model.starts_with("claude-")));
-        let is_openai = !is_rayu
-            && !is_openrouter_or_compat
-            && (lower_provider.contains("openai")
-                || lower_provider.contains("codex")
-                || (lower_provider.is_empty()
-                    && (lower_model.starts_with("gpt-")
-                        || lower_model.starts_with("o1")
-                        || lower_model.starts_with("o3")
-                        || lower_model.starts_with("o4")
-                        || lower_model.starts_with("o5"))));
-
-        let configured = if is_anthropic {
-            cfg.provider.anthropic_reasoning_effort.as_deref()
-        } else if is_openai {
-            cfg.provider.openai_reasoning_effort.as_deref()
-        } else {
-            None
-        };
-
-        // DeepSeek thinks at "high" when no level is sent, which is what the CLI
-        // does. The apps always send one, so they start at the same level.
-        let default_order: &[&str] = if is_rayu && lower_model.contains("deepseek") {
-            &["high", "medium"]
-        } else if is_rayu || is_anthropic || is_openai {
-            &["low", "medium"]
-        } else {
-            &["medium", "low"]
-        };
-
-        configured
-            .and_then(|value| {
-                efforts
-                    .iter()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(value))
-                    .cloned()
-            })
-            .or_else(|| {
-                default_order.iter().find_map(|target| {
-                    efforts
-                        .iter()
-                        .find(|candidate| candidate.as_str() == *target)
-                        .cloned()
-                })
-            })
-            .or_else(|| efforts.first().cloned())
-    };
+    let (efforts, default_effort) =
+        rayucode_base::provider::model_route_effort_capabilities(
+            Some(&route.provider),
+            Some(&route.api_method),
+            &route.model,
+        );
 
     route.supported_efforts = efforts;
     route.default_effort = default_effort;

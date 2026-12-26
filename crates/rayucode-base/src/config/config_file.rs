@@ -151,6 +151,18 @@ impl Config {
         cfg.save()
     }
 
+    /// Persist the global subagent worker effort (`agents.swarm_effort`).
+    /// None clears only the effort pin, leaving `swarm_model` untouched.
+    pub fn set_swarm_effort_default(effort: Option<&str>) -> anyhow::Result<()> {
+        let value = effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let mut cfg = Self::load_for_update()?;
+        cfg.agents.swarm_effort = value;
+        cfg.save()
+    }
+
     /// Add or replace a global agent profile in `[[agents.profiles]]`.
     pub fn upsert_agent_profile(profile: crate::config::AgentProfile) -> anyhow::Result<()> {
         let profile = crate::session::normalize_profile(profile)?;
