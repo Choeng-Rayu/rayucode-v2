@@ -2498,6 +2498,17 @@ impl Server {
             reload_marker_policy(&self.socket_path),
         );
 
+        // Desktop and the VS Code extension start this server right after they
+        // installed its version. Let the `rayu` command start that version too.
+        match crate::build::repair_channel_links() {
+            Ok(repaired) if repaired.is_empty() => {}
+            Ok(repaired) => crate::logging::info(&format!(
+                "Repaired the links that start rayu: {}",
+                repaired.join(", ")
+            )),
+            Err(error) => crate::logging::warn(&format!("Cannot repair the rayu links: {error}")),
+        }
+
         // Reclaim disk from stale agent scratch work (old cargo target dirs,
         // repo clones) and superseded binaries in builds/versions. This runs in
         // the long-lived daemon rather than at CLI startup, because short-lived

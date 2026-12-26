@@ -436,6 +436,12 @@ fi
 # ---------------------------------------------------------------------------
 
 INSTALL_STAGE="binary_install"
+# RayuCode Desktop and the VS Code extension used to make "stable" itself a link
+# to versions/<version>. Linking stable/rayu through it would replace the program
+# in that folder with a link to itself. This removes the link, not its target.
+if [ -L "$stable_dir" ]; then
+  rm -f "$stable_dir"
+fi
 mkdir -p "$INSTALL_DIR" "$stable_dir" "$current_dir" "$version_dir"
 
 version="${VERSION#v}"
