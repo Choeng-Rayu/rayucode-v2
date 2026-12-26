@@ -55,6 +55,8 @@
 //!
 //! Tool configuration is memory-only. Reconfigure after reconnecting, daemon
 //! restart, session resume, or fork, before starting the next turn.
+//! An idle engine upgrade keeps the configuration of open sessions, but custom
+//! tools fail until you have reconnected and configured them again.
 //! Custom tools run in your application,
 //! not in the SDK: subscribe before sending the message, validate each call's
 //! input, and return a result using the call id. Do not use blocking `run()` on

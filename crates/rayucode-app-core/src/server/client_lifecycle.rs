@@ -47,6 +47,7 @@ use super::comm_sync::{
     CommResyncPlanContext, handle_comm_plan_status, handle_comm_read_context,
     handle_comm_resync_plan, handle_comm_status, handle_comm_summary,
 };
+use super::idle_chat::lock_idle;
 use super::provider_control::{
     handle_cycle_model, handle_invalidate_anthropic_usage, handle_invalidate_openai_usage,
     handle_notify_auth_changed, handle_refresh_models, handle_set_compaction_mode,
@@ -1801,6 +1802,8 @@ pub(super) async fn handle_client(
                 | Request::SetPermissionMode { .. }
         ) {
             let id = request.id();
+            let has_turn = client_is_processing
+                || crate::turn_cancel_registry::has_active_turn(&client_session_id);
             let response: anyhow::Result<ServerEvent> = match request {
                 Request::QuestionResponse { session_id, request_id, response, .. } => {
                     if session_id != client_session_id {
@@ -1867,9 +1870,8 @@ pub(super) async fn handle_client(
                     crate::tool::sdk::complete(&client_connection_id, &client_session_id, &call_id, output, error)
                         .map(|()| ServerEvent::Ack { id })
                 }
-                Request::ConfigureTools { tools, .. } => {
-                    if client_is_processing || crate::turn_cancel_registry::has_active_turn(&client_session_id) { Err(anyhow::anyhow!("Session is busy")) }
-                    else if let Ok(mut locked) = agent.try_lock() {
+                Request::ConfigureTools { tools, .. } => match lock_idle(&agent, has_turn).await {
+                    Ok(mut locked) => {
                         let result = crate::tool::sdk::configure(locked.session_id(), &client_connection_id, tools, client_event_tx.clone());
                         if result.is_ok() {
                             locked.invalidate_sdk_tools();
@@ -1879,10 +1881,11 @@ pub(super) async fn handle_client(
                             continue;
                         }
                         result.map(|()| ServerEvent::Ack { id })
-                    } else { Err(anyhow::anyhow!("Session is busy")) }
+                    }
+                    Err(busy) => Err(busy),
                 }
-                Request::ListTools { .. } => {
-                    if let Ok(locked) = agent.try_lock() {
+                Request::ListTools { .. } => match lock_idle(&agent, has_turn).await {
+                    Ok(locked) => {
                         Ok(ServerEvent::Tools { id, tools: crate::tool::sdk::wire_definitions(
                             crate::tool::permission_gate::scope(
                                 &client_session_id,
@@ -1894,7 +1897,8 @@ pub(super) async fn handle_client(
                                 ),
                             ).await
                         ) })
-                    } else { Err(anyhow::anyhow!("Session is busy")) }
+                    }
+                    Err(busy) => Err(busy),
                 }
                 _ => unreachable!(),
             };

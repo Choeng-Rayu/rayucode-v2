@@ -1311,7 +1311,8 @@ async fn request_split_returns_forked_session_id() {
             .unwrap();
     });
 
-    let child_id = request_split(&session).await.unwrap();
+    let runtime = AcpRuntime::new(AcpProfile::Standard, ProviderChoice::Claude, None, None);
+    let child_id = runtime.request_split(&session).await.unwrap();
     assert_eq!(child_id, "ses_child_fork");
     daemon.await.unwrap();
 }

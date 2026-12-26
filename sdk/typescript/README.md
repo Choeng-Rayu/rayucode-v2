@@ -214,6 +214,9 @@ await client.configureTools(session.session_id, {});
   not the previous SDK selection. Do not treat these live-session controls as
   a persistent security boundary. Prefer a private ephemeral `RayucodeClient.launch()`
   instance for embedding rather than a shared or automatically resumed session.
+- An idle engine upgrade closes your connection, too, but keeps the policy: the
+  new version continues with it for every open session. Your callbacks fail until
+  you have reconnected and called `configureTools` again.
 - If a configuration acknowledgement times out, the SDK closes its connection
   rather than risk executing old callbacks against an uncertain new policy.
 

@@ -66,6 +66,52 @@ async fn server_run_refuses_to_replace_live_socket() {
     }
 }
 
+/// An app may need seconds to come back after an upgrade. Another window can be
+/// faster, and must find the limits the app has set.
+#[tokio::test]
+async fn limits_from_before_an_upgrade_apply_from_the_first_connection() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let saved = ["RAYU_RUNTIME_DIR", "RAYU_HOME"].map(|key| (key, std::env::var_os(key)));
+    for (key, _) in &saved {
+        crate::env::set_var(key, temp.path());
+    }
+    let session = "startup-limits-from-before";
+    let settings = temp.path().join("settings.json");
+    let limits = serde_json::json!({ session: { "disabled": ["bash"] } });
+    std::fs::write(&settings, limits.to_string()).expect("settings of the version before");
+    crate::env::set_var("RAYU_UPGRADE_TOOL_SETTINGS", &settings);
+
+    let socket_path = temp.path().join("rayu.sock");
+    let debug_socket_path = temp.path().join("rayu-debug.sock");
+    let server = Server::new_with_paths(
+        Arc::new(TestProvider),
+        socket_path.clone(),
+        debug_socket_path,
+    );
+    let running = tokio::spawn(async move { server.run().await });
+    let connected = async {
+        while crate::server::connect_socket(&socket_path).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        crate::tool::sdk::config(session)
+    };
+    let found = tokio::time::timeout(Duration::from_secs(20), connected).await;
+    running.abort();
+    let limits = found
+        .expect("the engine starts")
+        .expect("limits are in force");
+    assert_eq!(limits.disabled, ["bash"]);
+
+    crate::tool::sdk::remove_session(session);
+    for (key, value) in saved {
+        match value {
+            Some(value) => crate::env::set_var(key, value),
+            None => crate::env::remove_var(key),
+        }
+    }
+}
+
 #[tokio::test]
 async fn is_server_ready_returns_false_immediately_for_missing_socket() {
     let _guard = crate::storage::lock_test_env();

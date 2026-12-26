@@ -8,6 +8,7 @@
 
 - **Engine (`src/cli/acp.rs` + `src/cli/acp/*`)**:
   - Backed by the shared Rayu daemon (`~/.rayu`), so sessions created in CLI, TUI, Desktop, VS Code, Zed, JetBrains, or Neovim are immediately shared via `session/list`, `session/load`, `session/resume`, and `session/fork`.
+  - Survives an engine upgrade or restart: the next prompt, command or setting of an open session reconnects to the new engine and registers the editor's `mcpServers` again.
   - **Profiles**:
     - `standard` (default): strict ACP v1 spec for third-party IDEs (`rayu acp`).
     - `extended` / `full`: standard ACP v1 **plus** `_rayu/server_event` notifications for custom ACP hosts (`rayu acp --profile extended --product <cli|studio|rayucode>` or per-connection `_meta.rayu.profile` in `initialize`).
