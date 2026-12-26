@@ -66,9 +66,15 @@ const MAX_CANDIDATE_BYTES: usize = 320;
 /// Never restyle those spans so `markdown_link_target` stays 100% intact.
 const MARKDOWN_LINK_FG: Color = Color::Rgb(120, 180, 240);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    File,
+    Folder,
+}
+
 #[derive(Default)]
 struct PathExistsCache {
-    stat_entries: HashMap<PathBuf, (bool, Instant)>,
+    stat_entries: HashMap<PathBuf, (Option<PathKind>, Instant)>,
     git_roots: HashMap<PathBuf, (Option<PathBuf>, Instant)>,
     child_dirs: HashMap<PathBuf, (Vec<PathBuf>, Instant)>,
 }
@@ -250,134 +256,40 @@ pub(crate) fn parse_file_path_with_line(token: &str) -> (&str, Option<usize>) {
     (effective, None)
 }
 
-fn has_known_file_name_or_ext(path: &str) -> bool {
+/// Whether a name without a folder can be a file. Any ending counts, because
+/// only names that exist become links. `v1.2` and `3.5` are versions, not files.
+fn has_file_name(path: &str) -> bool {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if matches!(
         base,
-        "Cargo.toml"
-            | "Cargo.lock"
-            | "Makefile"
+        "Makefile"
             | "Dockerfile"
+            | "Containerfile"
             | "Justfile"
+            | "Gemfile"
+            | "Rakefile"
+            | "Podfile"
+            | "Brewfile"
+            | "Procfile"
+            | "Vagrantfile"
+            | "Jenkinsfile"
             | "README"
-            | "README.md"
             | "LICENSE"
-            | "AGENTS.md"
-            | "CLAUDE.md"
-            | "GEMINI.md"
-            | "DESIGN.md"
-            | "CHANGELOG.md"
-            | "package.json"
-            | "tsconfig.json"
-            | ".gitignore"
-            | ".gitattributes"
-            | ".dockerignore"
-            | ".editorconfig"
-            | ".env"
-            | ".env.local"
-            | ".env.example"
+            | "NOTICE"
+            | "AUTHORS"
+            | "CHANGELOG"
+            | "CODEOWNERS"
     ) {
         return true;
     }
-    let Some((stem, ext)) = base.rsplit_once('.') else {
-        return false;
-    };
-    if stem.is_empty() {
-        return false;
-    }
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "mts"
-            | "cts"
-            | "py"
-            | "pyi"
-            | "go"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hpp"
-            | "cs"
-            | "java"
-            | "kt"
-            | "kts"
-            | "swift"
-            | "dart"
-            | "scala"
-            | "zig"
-            | "rb"
-            | "php"
-            | "lua"
-            | "ex"
-            | "exs"
-            | "erl"
-            | "ml"
-            | "hs"
-            | "r"
-            | "jl"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "ps1"
-            | "bat"
-            | "cmd"
-            | "md"
-            | "mdx"
-            | "markdown"
-            | "rst"
-            | "toml"
-            | "json"
-            | "jsonc"
-            | "json5"
-            | "yaml"
-            | "yml"
-            | "xml"
-            | "html"
-            | "htm"
-            | "css"
-            | "scss"
-            | "sass"
-            | "less"
-            | "sql"
-            | "txt"
-            | "log"
-            | "env"
-            | "ini"
-            | "cfg"
-            | "conf"
-            | "lock"
-            | "proto"
-            | "graphql"
-            | "gql"
-            | "svelte"
-            | "vue"
-            | "astro"
-            | "prisma"
-            | "tf"
-            | "hcl"
-            | "nix"
-            | "sol"
-            | "gradle"
-            | "groovy"
-            | "diff"
-            | "patch"
-            | "csv"
-            | "tsv"
-            | "svg"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "pdf"
-    )
+    const MAX_ENDING_LEN: usize = 16;
+    base.rsplit_once('.').is_some_and(|(_, ending)| {
+        ending.len() <= MAX_ENDING_LEN
+            && ending.bytes().any(|b| b.is_ascii_alphabetic())
+            && ending
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
 }
 
 /// Fast lexical pre-filter before touching the workspace stat cache.
@@ -390,9 +302,10 @@ pub(crate) fn looks_like_file_path_candidate(path: &str) -> bool {
         || normalized.starts_with("mailto:")
         || normalized.starts_with("http:")
         || normalized.starts_with("https:")
+        || normalized.trim() != normalized
         || normalized
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+            .any(|c| (c.is_whitespace() && c != ' ') || c.is_control())
     {
         return false;
     }
@@ -401,24 +314,28 @@ pub(crate) fn looks_like_file_path_candidate(path: &str) -> bool {
         return false;
     }
     if normalized.contains('/') {
-        let last = normalized.rsplit('/').next().unwrap_or("");
+        // The name of a folder may end with a slash.
+        let name = normalized.trim_end_matches('/');
+        let last = name.rsplit('/').next().unwrap_or("");
         return !last.is_empty() && last != "." && last != "..";
     }
-    has_known_file_name_or_ext(normalized)
+    has_file_name(normalized)
 }
 
-fn stat_is_file_cached(resolved: &Path) -> bool {
+fn path_kind_cached(resolved: &Path) -> Option<PathKind> {
     let now = Instant::now();
     if let Ok(cache) = path_cache().lock()
-        && let Some(&(exists, stamp)) = cache.stat_entries.get(resolved)
+        && let Some(&(kind, stamp)) = cache.stat_entries.get(resolved)
         && now.saturating_duration_since(stamp) < PATH_CACHE_TTL
     {
-        return exists;
+        return kind;
     }
 
-    let exists = std::fs::metadata(resolved)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false);
+    let kind = match std::fs::metadata(resolved) {
+        Ok(meta) if meta.is_file() => Some(PathKind::File),
+        Ok(meta) if meta.is_dir() => Some(PathKind::Folder),
+        _ => None,
+    };
 
     if let Ok(mut cache) = path_cache().lock() {
         if cache.stat_entries.len() >= PATH_CACHE_MAX_ENTRIES {
@@ -426,12 +343,26 @@ fn stat_is_file_cached(resolved: &Path) -> bool {
         }
         cache
             .stat_entries
-            .insert(resolved.to_path_buf(), (exists, now));
+            .insert(resolved.to_path_buf(), (kind, now));
     }
-    exists
+    kind
 }
 
-fn find_git_root_cached(working_dir: &Path) -> Option<PathBuf> {
+fn stat_is_file_cached(resolved: &Path) -> bool {
+    path_kind_cached(resolved) == Some(PathKind::File)
+}
+
+/// Whether `candidate` names the file or folder at `resolved`. A folder needs a
+/// slash after its first letter, so that `docs`, `/help` and `/tmp` stay text.
+fn names_existing_path(resolved: &Path, candidate: &str) -> bool {
+    match path_kind_cached(resolved) {
+        Some(PathKind::File) => true,
+        Some(PathKind::Folder) => candidate.chars().skip(1).any(|ch| ch == '/'),
+        None => false,
+    }
+}
+
+pub(crate) fn find_git_root_cached(working_dir: &Path) -> Option<PathBuf> {
     let now = Instant::now();
     if let Ok(cache) = path_cache().lock()
         && let Some((root, stamp)) = cache.git_roots.get(working_dir)
@@ -517,7 +448,7 @@ fn candidate_matches_session_path(session_path: &str, candidate: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
-/// Resolve a candidate path against `working_dir`, expanding `file://` and
+/// Resolve a candidate file or folder against `working_dir`, expanding `file://` and
 /// `~/`, stripping a duplicated repo folder prefix, checking the enclosing git
 /// root, matching session tool-referenced files (so bare filenames like
 /// `ui_input.rs` resolve when unambiguous), and checking unique immediate
@@ -536,7 +467,7 @@ pub(crate) fn resolve_verified_file_path(
 
     // 1. Tilde expansion (`~/...`)
     if let Some(expanded) = expand_tilde_path(clean) {
-        return stat_is_file_cached(&expanded).then_some(expanded);
+        return names_existing_path(&expanded, clean).then_some(expanded);
     }
 
     // 2. Direct absolute path or `working_dir.join(clean)`
@@ -546,7 +477,7 @@ pub(crate) fn resolve_verified_file_path(
     } else {
         working_dir.join(path)
     };
-    if stat_is_file_cached(&direct) {
+    if names_existing_path(&direct, clean) {
         return Some(direct);
     }
     if path.is_absolute() {
@@ -560,7 +491,7 @@ pub(crate) fn resolve_verified_file_path(
             .and_then(|rest| rest.strip_prefix('/'))
     {
         let joined = working_dir.join(stripped);
-        if stat_is_file_cached(&joined) {
+        if names_existing_path(&joined, clean) {
             return Some(joined);
         }
     }
@@ -570,7 +501,7 @@ pub(crate) fn resolve_verified_file_path(
         && git_root != working_dir
     {
         let from_root = git_root.join(path);
-        if stat_is_file_cached(&from_root) {
+        if names_existing_path(&from_root, clean) {
             return Some(from_root);
         }
     }
@@ -621,7 +552,7 @@ pub(crate) fn resolve_verified_file_path(
         let mut unique_match: Option<PathBuf> = None;
         for child in immediate_child_dirs_cached(working_dir) {
             let probe = child.join(path);
-            if stat_is_file_cached(&probe) {
+            if names_existing_path(&probe, clean) {
                 if unique_match.is_some() {
                     return None;
                 }
@@ -738,6 +669,76 @@ fn parse_trailing_line_hint(following: &str) -> Option<usize> {
     parse_positive_usize(&digits_start[..digits_len])
 }
 
+/// A path in a text: bytes to skip for a leading `@`, where it is, and its line.
+type ResolvedToken = (usize, PathBuf, Option<usize>);
+
+/// Resolves `token`, with or without an `@` in front and a line number behind.
+fn resolve_token(
+    token: &str,
+    working_dir: &Path,
+    session_paths: &[String],
+) -> Option<ResolvedToken> {
+    let (path, line) = parse_file_path_with_line(token);
+    if let Some(resolved) = resolve_verified_file_path(working_dir, path, session_paths) {
+        return Some((0, resolved, line));
+    }
+    let after_at = token.strip_prefix('@').filter(|rest| !rest.is_empty())?;
+    let (path, line) = parse_file_path_with_line(after_at);
+    let resolved = resolve_verified_file_path(working_dir, path, session_paths)?;
+    Some((1, resolved, line))
+}
+
+fn folder_exists(working_dir: &Path, folder: &str) -> bool {
+    let is_folder = |path: &Path| path_kind_cached(path) == Some(PathKind::Folder);
+    if let Some(expanded) = expand_tilde_path(&format!("{folder}/")) {
+        return is_folder(&expanded);
+    }
+    is_folder(&working_dir.join(folder))
+        || find_git_root_cached(working_dir).is_some_and(|root| is_folder(&root.join(folder)))
+}
+
+/// Finds a file whose name goes on after a space, like `docs/My Plan.md`. `start`
+/// and `first_end` are the ends of its first word. Only looks in a folder that
+/// exists, and only a few words far. Returns where the name ends.
+fn resolve_name_with_spaces(
+    text: &str,
+    start: usize,
+    first_end: usize,
+    working_dir: &Path,
+    session_paths: &[String],
+) -> Option<(usize, ResolvedToken)> {
+    const MAX_MORE_WORDS: usize = 8;
+    let first = &text[start..first_end];
+    let (folder, _) = first.strip_prefix('@').unwrap_or(first).rsplit_once('/')?;
+    if !folder_exists(working_dir, folder) {
+        return None;
+    }
+    let mut end = first_end;
+    for _ in 0..MAX_MORE_WORDS {
+        let rest = text[end..].strip_prefix(' ')?;
+        let word = rest.split(char::is_whitespace).next()?;
+        if word.is_empty() {
+            return None;
+        }
+        end += 1 + word.len();
+        let (_, name_len) = trim_token_wrappers(&text[start..end])?;
+        let name_end = start + name_len;
+        if let Some(found) = resolve_token(&text[start..name_end], working_dir, session_paths)
+            && stat_is_file_cached(&found.1)
+        {
+            return Some((name_end, found));
+        }
+    }
+    None
+}
+
+/// A code block without a language is mostly a list of files or some output, so
+/// its paths are links. Source code keeps its own colors.
+fn is_plain_block(header: &str) -> bool {
+    let language = header.trim().trim_end_matches("(streaming...)").trim_end();
+    matches!(language, "" | "text" | "txt" | "plain" | "plaintext")
+}
+
 /// Collect a short lookahead snippet immediately following `byte_end` in
 /// `spans[span_idx]`, crossing into subsequent spans on the same line so
 /// `` `src/foo.rs` (line 42) `` extracts `Some(42)`.
@@ -792,8 +793,8 @@ pub(crate) fn linkify_rendered_lines_with_context(
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         let trimmed = plain.trim_start();
         let frame_trimmed = trimmed.trim_start_matches(['│', '┃', ' ']);
-        if frame_trimmed.starts_with("┌─") {
-            in_code_frame = true;
+        if let Some(header) = frame_trimmed.strip_prefix("┌─") {
+            in_code_frame = !is_plain_block(header);
             continue;
         }
         if in_code_frame {
@@ -841,47 +842,50 @@ pub(crate) fn linkify_rendered_lines_with_context(
                 }
                 let tok_end = pos;
                 let token = &text[tok_start..tok_end];
-                if let Some((inner_s, inner_e)) = trim_token_wrappers(token) {
-                    let candidate_full = &token[inner_s..inner_e];
-                    // Try exact token first; if it begins with `@` (e.g. `@src/foo.rs`),
-                    // also try stripping `@` when the raw token does not match a file.
-                    let mut chosen: Option<(usize, PathBuf, Option<usize>)> = None;
-                    let (path_only, line_num) = parse_file_path_with_line(candidate_full);
-                    if let Some(resolved) =
-                        resolve_verified_file_path(working_dir, path_only, session_paths)
-                    {
-                        chosen = Some((inner_s, resolved, line_num));
-                    } else if let Some(after_at) = candidate_full.strip_prefix('@')
-                        && !after_at.is_empty()
-                    {
-                        let (at_path, at_line) = parse_file_path_with_line(after_at);
-                        if let Some(resolved) =
-                            resolve_verified_file_path(working_dir, at_path, session_paths)
-                        {
-                            chosen = Some((inner_s + 1, resolved, at_line));
-                        }
+                let Some((inner_s, inner_e)) = trim_token_wrappers(token) else {
+                    continue;
+                };
+                let start = tok_start + inner_s;
+                // Inline code is often exactly one name, like `My Plan.md`.
+                let whole = (tok_start == 0 && text.contains(' '))
+                    .then(|| resolve_token(text, working_dir, session_paths))
+                    .flatten()
+                    .filter(|(_, path, _)| stat_is_file_cached(path))
+                    .map(|found| (0, text.len(), found));
+                let one_word = || {
+                    resolve_token(&token[inner_s..inner_e], working_dir, session_paths)
+                        .map(|found| (start, tok_start + inner_e, found))
+                };
+                // A folder may be the beginning of a longer name: `Rayu` and
+                // `Rayu Code/plan.md`.
+                let found = whole.or_else(|| match one_word() {
+                    Some(found) if stat_is_file_cached(&found.2.1) => Some(found),
+                    other => {
+                        resolve_name_with_spaces(text, start, tok_end, working_dir, session_paths)
+                            .map(|(end, found)| (start, end, found))
+                            .or(other)
                     }
-
-                    if let Some((match_inner_s, resolved_path, mut line_num)) = chosen {
-                        if line_num.is_none() {
-                            let lookahead = trailing_context_after_token(
-                                &line.spans,
-                                span_idx,
-                                tok_start + inner_e,
-                            );
-                            line_num = parse_trailing_line_hint(&lookahead);
-                        }
-                        let stored_path = resolved_path
-                            .strip_prefix(working_dir)
-                            .map(|rel| rel.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| resolved_path.to_string_lossy().into_owned());
-                        matches.push((
-                            tok_start + match_inner_s,
-                            tok_start + inner_e,
-                            stored_path,
-                            line_num,
-                        ));
+                });
+                let Some((start, end, (skip, resolved_path, mut line_num))) = found else {
+                    continue;
+                };
+                pos = pos.max(end);
+                if line_num.is_none() {
+                    let lookahead = trailing_context_after_token(&line.spans, span_idx, end);
+                    line_num = parse_trailing_line_hint(&lookahead);
+                }
+                let stored_path = resolved_path
+                    .strip_prefix(working_dir)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| resolved_path.to_string_lossy().into_owned());
+                // One link per word: a line may break at the space and drop it.
+                let mut word_start = start + skip;
+                for word in text[word_start..end].split(' ') {
+                    let word_end = word_start + word.len();
+                    if !word.is_empty() {
+                        matches.push((word_start, word_end, stored_path.clone(), line_num));
                     }
+                    word_start = word_end + 1;
                 }
             }
 
@@ -1021,140 +1025,5 @@ pub(crate) fn remap_wrapped_links_for_line(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn parse_file_path_with_line_supports_colon_col_hash_parens_and_file_urls() {
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs:42"),
-            ("src/lib.rs", Some(42))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs:42:10"),
-            ("src/lib.rs", Some(42))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs:42:10-45:20"),
-            ("src/lib.rs", Some(42))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs:42-58"),
-            ("src/lib.rs", Some(42))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs:42–58"),
-            ("src/lib.rs", Some(42))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs#L17"),
-            ("src/lib.rs", Some(17))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs#L17-L29"),
-            ("src/lib.rs", Some(17))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs(33)"),
-            ("src/lib.rs", Some(33))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs(33,8)"),
-            ("src/lib.rs", Some(33))
-        );
-        assert_eq!(
-            parse_file_path_with_line("file:///tmp/demo.rs#L12-L20"),
-            ("/tmp/demo.rs", Some(12))
-        );
-        assert_eq!(
-            parse_file_path_with_line("src/lib.rs"),
-            ("src/lib.rs", None)
-        );
-        assert_eq!(
-            parse_file_path_with_line("https://example.com:443/a"),
-            ("https://example.com:443/a", None)
-        );
-    }
-
-    #[test]
-    fn linkify_styles_only_existing_workspace_files_and_skips_code_blocks() {
-        clear_path_exists_cache();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        fs::create_dir_all(tmp.path().join("src")).unwrap();
-        fs::write(tmp.path().join("src/foo.rs"), "fn main() {}\n").unwrap();
-
-        let mut lines = vec![
-            Line::from(vec![
-                Span::raw("Updated "),
-                Span::styled("src/foo.rs:42", Style::default().bg(Color::Rgb(45, 45, 45))),
-                Span::raw(" and ignored v1.2/bar.rs and application/json."),
-            ]),
-            Line::from("┌─ rust "),
-            Line::from("│ // see src/foo.rs:10 inside code block"),
-            Line::from("└─"),
-            Line::from("│ ┌─ rust "),
-            Line::from("│ │ // see src/foo.rs:11 inside blockquoted code block"),
-            Line::from("│ └─"),
-            Line::from("See (src/foo.rs#L5) and src/foo.rs:12-20 │ notes."),
-        ];
-
-        let links = linkify_rendered_lines(&mut lines, tmp.path());
-        assert_eq!(links.len(), 3, "links={links:?}");
-        assert_eq!(links[0].abs_line, 0);
-        assert_eq!(links[0].col_start, 8);
-        assert_eq!(links[0].col_width, "src/foo.rs:42".len());
-        assert_eq!(links[0].path, "src/foo.rs");
-        assert_eq!(links[0].line_number, Some(42));
-        assert_eq!(lines[0].spans[1].style.fg, Some(file_link_color()));
-        assert!(
-            lines[0].spans[1]
-                .style
-                .add_modifier
-                .contains(Modifier::UNDERLINED)
-        );
-        assert_eq!(lines[0].spans[1].style.bg, Some(Color::Rgb(45, 45, 45)));
-
-        assert_eq!(lines[2].spans.len(), 1);
-        assert_eq!(lines[2].spans[0].style.fg, None);
-        assert_eq!(lines[5].spans.len(), 1);
-        assert_eq!(lines[5].spans[0].style.fg, None);
-
-        assert_eq!(links[1].abs_line, 7);
-        assert_eq!(links[1].path, "src/foo.rs");
-        assert_eq!(links[1].line_number, Some(5));
-        assert_eq!(links[1].col_start, 5);
-        assert_eq!(links[2].abs_line, 7);
-        assert_eq!(links[2].path, "src/foo.rs");
-        assert_eq!(links[2].line_number, Some(12));
-    }
-
-    #[test]
-    fn linkify_supports_at_mentions_file_urls_parens_trailing_line_and_session_bare_names() {
-        clear_path_exists_cache();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        fs::create_dir_all(tmp.path().join("crates/app/src")).unwrap();
-        let target = tmp.path().join("crates/app/src/handler.rs");
-        fs::write(&target, "pub fn handle() {}\n").unwrap();
-        let file_url = format!("file://{}#L7", target.display());
-        let session_paths = vec!["crates/app/src/handler.rs".to_string()];
-
-        let mut lines = vec![Line::from(vec![
-            Span::raw("See @crates/app/src/handler.rs:14 and "),
-            Span::styled("handler.rs", Style::default().bg(Color::Rgb(45, 45, 45))),
-            Span::raw(" (line 21), plus crates/app/src/handler.rs(9) and "),
-            Span::raw(file_url.clone()),
-        ])];
-
-        let links = linkify_rendered_lines_with_context(&mut lines, tmp.path(), &session_paths);
-        assert_eq!(links.len(), 4, "links={links:?}");
-        assert_eq!(links[0].path, "crates/app/src/handler.rs");
-        assert_eq!(links[0].line_number, Some(14));
-        assert_eq!(links[1].path, "crates/app/src/handler.rs");
-        assert_eq!(links[1].line_number, Some(21));
-        assert_eq!(links[2].path, "crates/app/src/handler.rs");
-        assert_eq!(links[2].line_number, Some(9));
-        assert_eq!(links[3].path, "crates/app/src/handler.rs");
-        assert_eq!(links[3].line_number, Some(7));
-    }
-}
+#[path = "ui_file_links_tests.rs"]
+mod tests;
