@@ -573,7 +573,15 @@ pub fn enrich_model_route(route: &mut ModelRouteInfo) {
             None
         };
 
-        let prefer_low_default = is_rayu || is_anthropic || is_openai;
+        // DeepSeek thinks at "high" when no level is sent, which is what the CLI
+        // does. The apps always send one, so they start at the same level.
+        let default_order: &[&str] = if is_rayu && lower_model.contains("deepseek") {
+            &["high", "medium"]
+        } else if is_rayu || is_anthropic || is_openai {
+            &["low", "medium"]
+        } else {
+            &["medium", "low"]
+        };
 
         configured
             .and_then(|value| {
@@ -583,12 +591,7 @@ pub fn enrich_model_route(route: &mut ModelRouteInfo) {
                     .cloned()
             })
             .or_else(|| {
-                let order: &[&str] = if prefer_low_default {
-                    &["low", "medium"]
-                } else {
-                    &["medium", "low"]
-                };
-                order.iter().find_map(|target| {
+                default_order.iter().find_map(|target| {
                     efforts
                         .iter()
                         .find(|candidate| candidate.as_str() == *target)
@@ -773,6 +776,17 @@ mod tests {
                 vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             );
             assert_eq!(rayu.default_effort.as_deref(), Some("low"));
+        }
+
+        // Hosted DeepSeek starts at its own default, like in the CLI
+        for model in ["deepseek-v4.1-flash-1017-cloud", "DeepSeek-V4-Pro"] {
+            let mut hosted_deepseek = route("Rayu", model, "rayu");
+            enrich_model_route(&mut hosted_deepseek);
+            assert_eq!(
+                hosted_deepseek.supported_efforts,
+                vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            );
+            assert_eq!(hosted_deepseek.default_effort.as_deref(), Some("high"));
         }
 
         // OpenRouter, DeepSeek, Copilot resolve medium / low / first
