@@ -16,6 +16,11 @@
 //! the main socket.
 // Tests hold the std env/home serialization lock across awaits on purpose.
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
+// Use `note!`: it works without anybody who reads it.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
+#[macro_use]
+mod notes;
 
 pub mod allocator;
 pub mod background_progress;
@@ -469,11 +474,11 @@ async fn daemon_user_connections_live(socket: &std::path::Path) -> Option<Daemon
     match tokio::time::timeout(std::time::Duration::from_millis(500), probe).await {
         Ok(Ok(snapshot)) => Some(snapshot),
         Ok(Err(error)) => {
-            eprintln!("Harness presence snapshot unavailable: {error:#}");
+            note!("Harness presence snapshot unavailable: {error:#}");
             None
         }
         Err(_) => {
-            eprintln!("Harness presence probe timed out, preserving last presence snapshot");
+            note!("Harness presence probe timed out, preserving last presence snapshot");
             None
         }
     }
@@ -710,7 +715,7 @@ async fn run_bridge_with_watchdog(
                 }
             }
             if reachable {
-                eprintln!(
+                note!(
                     "harness API bridge: another bridge already owns {}; exiting",
                     api_socket.display()
                 );
@@ -741,7 +746,7 @@ async fn run_bridge_with_watchdog(
     // than warning on every build.
     #[cfg(windows)]
     if pipe_is_connectable(&api_socket).await {
-        eprintln!(
+        note!(
             "harness API bridge: another bridge already owns {}; exiting",
             api_socket.display()
         );
@@ -765,7 +770,7 @@ async fn run_bridge_with_watchdog(
                 }
             }
             if reachable {
-                eprintln!(
+                note!(
                     "harness API bridge: another bridge already owns {}; exiting",
                     api_socket.display()
                 );
@@ -810,7 +815,7 @@ async fn run_bridge_with_watchdog(
     };
     #[cfg(not(unix))]
     let _ = watchdog_interval;
-    eprintln!(
+    note!(
         "harness API bridge: listening on {} -> {}",
         api_socket.display(),
         legacy_socket.display()
@@ -827,7 +832,7 @@ async fn run_bridge_with_watchdog(
                 match reload_handoff::perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
                     Ok(()) => return Ok(()),
                     Err(error) => {
-                        eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
+                        note!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
                         continue;
                     }
                 }
@@ -840,7 +845,7 @@ async fn run_bridge_with_watchdog(
                         .ok()
                         .is_some_and(|meta| meta.dev() == expected_dev && meta.ino() == expected_ino);
                     if !still_ours {
-                        eprintln!(
+                        note!(
                             "harness API bridge: socket {} was removed or replaced; exiting",
                             api_socket.display()
                         );
@@ -866,7 +871,7 @@ async fn run_bridge_with_watchdog(
                         return Ok(());
                     }
                     Err(error) => {
-                        eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
+                        note!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
                         continue;
                     }
                 }
@@ -878,14 +883,14 @@ async fn run_bridge_with_watchdog(
             Err(error) => {
                 // Transient accept errors (EMFILE/ENFILE/ECONNABORTED/EINTR)
                 // must not crash the bridge and disconnect every active client.
-                eprintln!("harness API bridge: accept error: {error}");
+                note!("harness API bridge: accept error: {error}");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
         };
         #[cfg(unix)]
         if let Err(error) = rayucode_transport::verify_peer_same_uid(&stream) {
-            eprintln!("harness API bridge: rejecting peer connection: {error}");
+            note!("harness API bridge: rejecting peer connection: {error}");
             continue;
         }
         let legacy = legacy_socket.clone();
@@ -895,7 +900,7 @@ async fn run_bridge_with_watchdog(
             if let Err(error) =
                 handle_api_client(stream, legacy, config_bus, Some(upgrade_ctl)).await
             {
-                eprintln!("harness API bridge: client ended: {error:#}");
+                note!("harness API bridge: client ended: {error:#}");
             }
             // A closed client drops its translation state and buffers.
             allocator::trim();

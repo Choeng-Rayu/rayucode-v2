@@ -31,13 +31,13 @@ fn open_log_writer(path: &std::path::Path) -> Option<BufWriter<std::fs::File>> {
     if let Some(dir) = path.parent()
         && let Err(error) = std::fs::create_dir_all(dir)
     {
-        eprintln!("Cannot create API timing log directory: {error}");
+        note!("Cannot create API timing log directory: {error}");
     }
     // Keep one previous generation instead of growing forever.
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES)
         && let Err(error) = std::fs::rename(path, path.with_extension("log.1"))
     {
-        eprintln!("Cannot rotate API timing log: {error}");
+        note!("Cannot rotate API timing log: {error}");
     }
     match std::fs::OpenOptions::new()
         .create(true)
@@ -46,7 +46,7 @@ fn open_log_writer(path: &std::path::Path) -> Option<BufWriter<std::fs::File>> {
     {
         Ok(file) => Some(BufWriter::new(file)),
         Err(error) => {
-            eprintln!("Cannot open API timing log: {error}");
+            note!("Cannot open API timing log: {error}");
             None
         }
     }
@@ -73,7 +73,7 @@ fn log_sender() -> &'static mpsc::SyncSender<LogEntry> {
                         if let Some(w) = writer.as_mut()
                             && let Err(error) = w.write_all(entry.line.as_bytes())
                         {
-                            eprintln!("Cannot write API timing log: {error}");
+                            note!("Cannot write API timing log: {error}");
                             writer = None;
                         }
                     };

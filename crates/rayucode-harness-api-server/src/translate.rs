@@ -1290,7 +1290,7 @@ impl BridgeState {
                     }
                 }
                 let completed = list_started.elapsed();
-                eprintln!(
+                note!(
                     "harness API bridge: list_sessions ids={:.1}ms metadata={:.1}ms total={:.1}ms count={}",
                     ids_loaded.as_secs_f64() * 1_000.0,
                     metadata_loaded.as_secs_f64() * 1_000.0,
