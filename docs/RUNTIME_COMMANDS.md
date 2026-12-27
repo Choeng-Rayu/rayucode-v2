@@ -79,6 +79,8 @@ session's runtime host, including SSH and managed remote runtimes.
   newer binary is available. Initial reply is request acceptance, not completion.
 - `auth`, `logout`: runtime-host auth inspection and explicitly confirmed
   provider credential removal, subject to supported shared auth stores.
+- `phone`: pairs the RayuCode phone app with this computer, and lists, changes and
+  removes phones. Works without a session (`phone_v1`). See [Phones](PHONE.md).
 
 `transfer_session` is a separate lifecycle operation, exposed as
 `transferSession` / `transfer_session`. It creates a real runtime-compacted child

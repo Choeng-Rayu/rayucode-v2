@@ -20,6 +20,7 @@ members = [
     "crates/rayucode-gateway-types",
     "crates/rayucode-import-core",
     "crates/rayucode-pdf",
+    "crates/rayucode-phone",
     "crates/rayucode-logging",
     "crates/rayucode-background-types",
     "crates/rayucode-batch-types",
@@ -199,6 +200,7 @@ rayucode-provider-doctor = { path = "crates/rayucode-provider-doctor" }
 # third-party provider crates live disconnected in crates/un-use-provider/.
 rayucode-provider-rayu-runtime = { path = "crates/rayucode-provider-rayu-runtime" }
 rayucode-selfdev-types = { path = "crates/rayucode-selfdev-types" }
+rayucode-harness-api = { path = "crates/rayucode-harness-api" }
 rayucode-harness-api-server = { path = "crates/rayucode-harness-api-server" }
 
 # Archive extraction (for auto-update)

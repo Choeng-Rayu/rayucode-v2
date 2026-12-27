@@ -30,4 +30,5 @@ pub mod telemetry;
 pub mod terminal;
 pub mod tui_launch;
 
+mod phone;
 mod telegram;

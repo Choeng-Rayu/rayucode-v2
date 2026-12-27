@@ -148,6 +148,9 @@ pub(super) async fn connection_presence_pong(
     if super::telegram_bridge::is_polling_active_or_spawned() {
         capabilities.push(crate::telegram_remote::DAEMON_CAPABILITY.into());
     }
+    if super::phone::is_available() {
+        capabilities.push(rayucode_harness_api::PHONE_CAPABILITY.into());
+    }
     ServerEvent::Pong {
         id,
         native_ssh_protocol: Some(1),

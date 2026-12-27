@@ -29,6 +29,8 @@ pub use edit_stats::{
     SessionEditStats, enrich_sessions_from_edit_stats, enrich_sessions_from_local_edit_stats,
     record_session_edit,
 };
+mod phone;
+pub use phone::{PairedPhone, PhoneAsking, PhoneCode, PhoneStatus};
 mod requests;
 mod runtime_commands;
 pub use runtime_commands::{RuntimeCommand, RuntimeCommandOutput};
@@ -93,7 +95,9 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 25: `context_usage_v1` capability; `RuntimeCommand::Context` with the
 ///   argument `usage` answers with just the sizes, also during a turn; additive
 ///   `RuntimeCommand::Autocompact` and optional `ApiRequest::Compact.instructions`.
-pub const API_VERSION_MINOR: u32 = 25;
+/// - 26: `phone_v1` capability; additive `RuntimeCommand::Phone`, answered with
+///   a [`PhoneStatus`].
+pub const API_VERSION_MINOR: u32 = 26;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -9,7 +9,7 @@
 //! Two arenas are plenty for a handful of connections, and trimming after the
 //! bursty list/attach work returns those pages to the OS.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Arena cap applied at startup. `MALLOC_ARENA_MAX` still wins when set.
@@ -19,6 +19,13 @@ const DEFAULT_ARENA_MAX: i32 = 2;
 const MIN_TRIM_INTERVAL_MS: u64 = 2_000;
 
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+static IS_GUEST: AtomicBool = AtomicBool::new(false);
+
+/// The daemon serves its phones with this code too, and looks after its own
+/// heap. There a trim would hold up every session.
+pub fn leave_to_host() {
+    IS_GUEST.store(true, Ordering::Relaxed);
+}
 
 /// Configure the system allocator. Call once, before spawning threads.
 pub fn configure() {
@@ -35,6 +42,9 @@ pub fn configure() {
 
 /// Return freed heap pages to the OS, at most once per interval.
 pub fn trim() {
+    if IS_GUEST.load(Ordering::Relaxed) {
+        return;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)

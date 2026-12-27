@@ -180,6 +180,42 @@ fn project_init_v1_23_capability_and_mixed_version_compat() {
 }
 
 #[test]
+fn phone_v1_26_wire_shape() {
+    const { assert!(API_VERSION_MINOR >= 26) };
+    assert_eq!(PHONE_CAPABILITY, "phone_v1");
+    let request = ApiRequest::GlobalRuntimeCommand {
+        command: RuntimeCommand::Phone,
+        args: vec!["confirm".into(), "4821".into(), "default".into()],
+    };
+    let wire = serde_json::json!({"req": "global_runtime_command", "command": "phone",
+        "args": ["confirm", "4821", "default"]});
+    assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    assert!(RuntimeCommand::Phone.supports_global_scope());
+
+    let wire = serde_json::json!({
+        "on": true,
+        "name": "Dara's Mac",
+        "port": 47820,
+        "addresses": ["192.168.0.7", "100.77.1.2"],
+        "code": {"link": "rayucode://pair?v=1", "expires_at_ms": 1_798_360_900_000_u64},
+        "asking": {"name": "Galaxy S24", "number": "4821", "expires_at_ms": 1_798_360_990_000_u64},
+        "phones": [{"key": "k", "name": "Galaxy S24", "may": "default",
+            "added_ms": 1_798_350_000_000_u64, "seen_ms": 1_798_360_000_000_u64, "online": true}],
+        "problem": "Port 47820 is used by another program.",
+    });
+    let status: PhoneStatus = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&status).unwrap(), wire);
+    assert!(!format!("{status:?}").contains("rayucode://"));
+    // What is not there is left out, and what is new is ignored.
+    let quiet = serde_json::json!({"on": false, "later": {"a": 1}});
+    let quiet: PhoneStatus = serde_json::from_value(quiet).unwrap();
+    assert_eq!(quiet, PhoneStatus::default());
+    let wire =
+        serde_json::json!({"on": false, "name": "", "port": 0, "addresses": [], "phones": []});
+    assert_eq!(serde_json::to_value(&quiet).unwrap(), wire);
+}
+
+#[test]
 fn context_usage_v1_25_wire_shape() {
     const { assert!(API_VERSION_MINOR >= 25) };
     assert_eq!(CONTEXT_USAGE_CAPABILITY, "context_usage_v1");

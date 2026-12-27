@@ -214,6 +214,7 @@ always `false`).
 | How do tools register and dispatch? | `app-core/src/tool/mod.rs` |
 | What tools exist? | `app-core/src/tool/*.rs` (108 files) |
 | What can a client request? | `protocol/src/wire.rs` |
+| What may a phone do, and how does it connect? | `rayucode-phone/src/rights.rs`, `docs/PHONE.md` |
 | Where does auth come from? | `base/src/auth/`, `base/src/external_auth.rs` |
 | Why does model discovery behave this way? | `base/src/provider/catalog_*` |
 | Where does a UI row get rendered? | `tui/src/tui/`, leaves in `tui-render`/`tui-style` |

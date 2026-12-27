@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 25;
+export const API_VERSION_MINOR = 26;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -30,6 +30,11 @@ export const COMPACTION_OUTCOME_CAPABILITY = "compaction_outcome_v1";
  * on a model are compacted by themselves. `compact` takes `instructions`.
  */
 export const CONTEXT_USAGE_CAPABILITY = "context_usage_v1";
+/**
+ * `phone` pairs the RayuCode phone app with this computer and answers with a
+ * {@link PhoneStatus}. Works without a session.
+ */
+export const PHONE_CAPABILITY = "phone_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -171,6 +176,7 @@ export const KNOWN_RUNTIME_COMMANDS = [
   "ambient",
   "init",
   "autocompact",
+  "phone",
 ] as const;
 
 export type RuntimeCommand =
@@ -212,7 +218,8 @@ export type RuntimeCommand =
   | "schedules"
   | "ambient"
   | "init"
-  | "autocompact";
+  | "autocompact"
+  | "phone";
 
 /** The parts of a context, in the order in which they are shown. */
 export type ContextPartId =
@@ -261,6 +268,39 @@ export interface ContextUsage {
   auto_compact?: AutoCompact;
   parts: ContextPart[];
   tip?: string;
+}
+
+/** A phone that is paired with this computer. */
+export interface PairedPhone {
+  /** Its public key. `may` and `remove` need it. */
+  key: string;
+  name: string;
+  /** The highest permission mode that it can choose. */
+  may: PermissionMode;
+  added_ms: number;
+  seen_ms: number;
+  online: boolean;
+}
+
+/**
+ * The phones of this computer (v1.26). It is the `data` of the runtime command
+ * `phone`, whatever that was asked to do. See `docs/PHONE.md`.
+ */
+export interface PhoneStatus {
+  /** Phones can connect. Off by default, and then there is no open port. */
+  on: boolean;
+  /** What the computer is called on the phone. */
+  name: string;
+  port: number;
+  /** Where phones can reach the computer, the best first. */
+  addresses: string[];
+  /** `link` is what a new phone has to scan, as a QR code. It works once. */
+  code?: { link: string; expires_at_ms: number };
+  /** A new phone that waits for a yes. It shows the same number. */
+  asking?: { name: string; number: string; expires_at_ms: number };
+  phones: PairedPhone[];
+  /** Why phones cannot connect, as a sentence for the user. */
+  problem?: string;
 }
 
 export interface RuntimeCommandOutput {
