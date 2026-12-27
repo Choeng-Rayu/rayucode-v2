@@ -553,7 +553,9 @@ impl RayuProvider {
             })
         });
         let (inner, attempt) = retry::open_with_retry(&open, session_id.as_deref()).await?;
-        Ok(retry::transport_retry_stream(inner, open, attempt))
+        Ok(retry::transport_retry_stream(
+            inner, open, attempt, session_id,
+        ))
     }
 }
 
