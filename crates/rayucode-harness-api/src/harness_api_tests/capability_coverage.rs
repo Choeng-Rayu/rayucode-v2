@@ -51,7 +51,18 @@ const LEDGER: &[(&str, Disposition)] = &[
     ("CancelSoftInterrupts", Covered),
     ("Clear", Covered),
     ("ClientDebugResponse", ClientInternal),
+    (
+        "CommApprovePlan",
+        Gap(
+            "a client cannot let the user accept the plan that an agent of a swarm \
+             proposed. The agent waits until its main agent answers",
+        ),
+    ),
     ("CommMessage", ClientInternal),
+    (
+        "CommRejectPlan",
+        Gap("the same for a plan that the user does not want"),
+    ),
     ("CommStop", ClientInternal),
     ("CommTaskControl", ClientInternal),
     ("Compact", Covered),

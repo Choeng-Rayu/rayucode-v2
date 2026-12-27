@@ -1593,12 +1593,9 @@ async fn handle_comm_assign_task_with_mode(
     let brief =
         super::swarm_todo_link::assignment_brief(&req_session_id, &selected_task_id, &content);
     let mut notification = if let Some(ref extra) = message {
-        format!(
-            "Task assigned to you by coordinator: {} — {}",
-            content, extra
-        )
+        format!("Task assigned to you by coordinator: {content} — {extra}")
     } else {
-        format!("Task assigned to you by coordinator: {}", content)
+        format!("Task assigned to you by coordinator: {content}")
     };
     if let Some(brief) = brief.as_deref() {
         notification.push_str("\n\n");
@@ -1606,6 +1603,14 @@ async fn handle_comm_assign_task_with_mode(
     }
     let assignment_text = combine_assignment_text(&content, message.as_deref());
     set_member_task_label(&target_session, &assignment_text, swarm_members).await;
+    super::swarm_board::record_task(
+        &swarm_id,
+        &req_session_id,
+        &target_session,
+        Some(&assignment_text),
+        swarm_members,
+    )
+    .await;
     update_member_status(
         &target_session,
         "queued",
@@ -1644,12 +1649,11 @@ async fn handle_comm_assign_task_with_mode(
     )
     .await;
 
-    let target_has_client = {
-        let connections = client_connections.read().await;
-        connections
-            .values()
-            .any(|connection| connection.session_id == target_session)
-    };
+    let target_has_client = client_connections
+        .read()
+        .await
+        .values()
+        .any(|connection| connection.session_id == target_session);
     if !target_has_client && let Some(agent_arc) = target_agent {
         let target_session_for_run = target_session.clone();
         let swarm_members_for_run = Arc::clone(swarm_members);
@@ -1677,10 +1681,7 @@ async fn handle_comm_assign_task_with_mode(
         );
     }
 
-    let plan_msg = format!(
-        "Plan updated: task '{}' assigned to {}.",
-        selected_task_id, target_session
-    );
+    let plan_msg = format!("Plan updated: task '{selected_task_id}' assigned to {target_session}.");
     for sid in participant_ids {
         if sid == target_session || sid == req_session_id {
             continue;
@@ -2734,14 +2735,8 @@ async fn require_plan_driver_swarm(
         return None;
     };
 
-    let is_coordinator = {
-        let coordinators = swarm_coordinators.read().await;
-        coordinators
-            .get(&swarm_id)
-            .map(|coordinator| coordinator == req_session_id)
-            .unwrap_or(false)
-    };
-    if is_coordinator {
+    let coordinator = swarm_coordinators.read().await.get(&swarm_id).cloned();
+    if coordinator.as_deref() == Some(req_session_id) {
         return Some(swarm_id);
     }
 

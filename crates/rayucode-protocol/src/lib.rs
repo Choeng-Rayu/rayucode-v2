@@ -38,6 +38,7 @@ impl std::fmt::Debug for ProviderOAuthEmail {
 mod comm_format;
 mod notifications;
 mod project_activity;
+mod swarm_board;
 
 pub use comm_format::*;
 pub use notifications::{FeatureToggle, NotificationType};
@@ -47,6 +48,7 @@ pub use rayucode_session_types::{
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
     TurnNotice, TurnNoticeSeverity, TurnStopReason,
 };
+pub use swarm_board::*;
 
 use rayucode_batch_types::BatchProgress;
 use rayucode_message_types::{InputShellResult, ToolCall};
@@ -886,6 +888,12 @@ pub struct SwarmLiveStatus {
     pub status_detail: Option<String>,
     pub tool_name: Option<String>,
     pub tool_intent: Option<String>,
+    /// What the running tool works on: a file, a command or an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_target: Option<String>,
+    /// Time in the current phase or tool. `elapsed_ms` is the whole turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<u64>,
     pub stop_reason: Option<String>,
     pub stream_message_ended: bool,
     /// Completed / total subcalls for an active `batch` tool call.

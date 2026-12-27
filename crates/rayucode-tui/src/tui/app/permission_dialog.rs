@@ -16,16 +16,42 @@ use crate::tui::color_support::rgb;
 use crate::tui::markdown::wrap_line;
 
 #[derive(Debug, Clone)]
-pub(super) struct PendingPermissionPrompt {
+pub(crate) struct PendingPermissionPrompt {
     pub session_id: String,
     pub request_id: String,
     pub tool_name: String,
     pub description: String,
     pub risk_tier: Option<String>,
     pub input_preview: Option<String>,
+    /// The whole input as Markdown, for the swarm board.
+    pub details: String,
+    /// The agent that asks, when it is not the one this chat is with.
+    pub agent: Option<String>,
+    pub asked_at: std::time::Instant,
 }
 
 impl PendingPermissionPrompt {
+    pub fn new(
+        session_id: String,
+        request_id: String,
+        tool_name: String,
+        description: String,
+        risk_tier: Option<String>,
+        input: &serde_json::Value,
+    ) -> Self {
+        Self {
+            session_id,
+            request_id,
+            description,
+            risk_tier,
+            input_preview: Self::format_input_preview(input),
+            details: super::activity_dashboard::swarm_board::input_markdown(&tool_name, input),
+            tool_name,
+            agent: None,
+            asked_at: std::time::Instant::now(),
+        }
+    }
+
     pub fn format_input_preview(input: &serde_json::Value) -> Option<String> {
         if input.is_null() {
             return None;
@@ -94,6 +120,18 @@ impl PermissionDialog {
             return;
         }
         self.queued.push_back(prompt);
+    }
+
+    /// All that wait for an answer, in the order they came.
+    pub fn waiting(&self) -> impl Iterator<Item = &PendingPermissionPrompt> {
+        let active = self.submitted.is_none().then_some(&self.active);
+        active.into_iter().chain(&self.queued)
+    }
+
+    /// Keep only what `keep` accepts. Returns `false` if nothing is left.
+    pub fn retain(&mut self, mut keep: impl FnMut(&PendingPermissionPrompt) -> bool) -> bool {
+        self.queued.retain(&mut keep);
+        keep(&self.active) || self.advance()
     }
 
     /// Advance to the next queued permission request, or return `false` if none remain.
@@ -286,14 +324,33 @@ mod tests {
     use super::*;
 
     fn sample_prompt(id: &str) -> PendingPermissionPrompt {
-        PendingPermissionPrompt {
-            session_id: "sess-1".into(),
-            request_id: id.into(),
-            tool_name: "bash".into(),
-            description: "Run cargo test".into(),
-            risk_tier: Some("medium".into()),
-            input_preview: Some("cargo test -p rayucode-tui".into()),
-        }
+        PendingPermissionPrompt::new(
+            "sess-1".into(),
+            id.into(),
+            "bash".into(),
+            "Run cargo test".into(),
+            Some("medium".into()),
+            &serde_json::json!({"command": "cargo test -p rayucode-tui"}),
+        )
+    }
+
+    #[test]
+    fn any_prompt_can_leave_the_queue() {
+        let mut dialog = PermissionDialog::new(sample_prompt("p1"));
+        dialog.enqueue(sample_prompt("p2"));
+        dialog.enqueue(sample_prompt("p3"));
+        let ids = |dialog: &PermissionDialog| -> Vec<String> {
+            dialog.waiting().map(|p| p.request_id.clone()).collect()
+        };
+        assert_eq!(ids(&dialog), ["p1", "p2", "p3"]);
+        assert!(dialog.retain(|p| p.request_id != "p2"));
+        assert_eq!(ids(&dialog), ["p1", "p3"]);
+        dialog.submitted = Some(1);
+        assert_eq!(ids(&dialog), ["p3"], "the first one has its answer");
+        assert!(dialog.retain(|p| p.request_id != "p1"));
+        assert_eq!(ids(&dialog), ["p3"]);
+        assert_eq!(dialog.submitted, None, "the next one is not answered yet");
+        assert!(!dialog.retain(|_| false));
     }
 
     #[test]

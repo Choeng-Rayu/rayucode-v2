@@ -800,12 +800,8 @@ pub(super) fn register_runtime_hooks(
     file_touch: super::FileTouchService,
     sessions: super::SessionAgents,
 ) {
-    if let Ok(mut guard) = FILE_TOUCH_HOOK.write() {
-        *guard = Some(file_touch);
-    }
-    if let Ok(mut guard) = SESSIONS_HOOK.write() {
-        *guard = Some(sessions);
-    }
+    *FILE_TOUCH_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(file_touch);
+    *SESSIONS_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(sessions);
 }
 
 #[derive(Default, Clone)]
@@ -944,20 +940,14 @@ async fn broadcast_swarm_status_now(
 
     // Snapshot file touches and non-blocking session metadata before locking
     // `swarm_members` so we never hold the member map lock across `.await`.
-    let file_touch = match FILE_TOUCH_HOOK.read() {
-        Ok(guard) => guard.clone(),
-        Err(err) => {
-            crate::logging::debug(&format!("swarm FILE_TOUCH_HOOK lock poisoned: {err}"));
-            None
-        }
-    };
-    let sessions = match SESSIONS_HOOK.read() {
-        Ok(guard) => guard.clone(),
-        Err(err) => {
-            crate::logging::debug(&format!("swarm SESSIONS_HOOK lock poisoned: {err}"));
-            None
-        }
-    };
+    let file_touch = FILE_TOUCH_HOOK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let sessions = SESSIONS_HOOK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut files_by_session: HashMap<String, Vec<String>> = HashMap::new();
     let mut meta_by_session: HashMap<String, NonBlockingSessionMeta> = HashMap::new();
     for sid in &session_ids {
@@ -2065,8 +2055,17 @@ pub(super) async fn update_member_status_with_report_tldr(
             if let Some(recipient_session_id) = recipient_session_id {
                 let short_id = rayucode_swarm_core::short_session_id(session_id);
                 let name = agent_name.as_deref().unwrap_or(&short_id);
-                let msg =
-                    completion_notification_message(name, status, completion_report.as_deref());
+                let report = completion_report.as_deref();
+                let msg = completion_notification_message(name, status, report);
+                super::swarm_board::record_report(
+                    id,
+                    session_id,
+                    &recipient_session_id,
+                    status,
+                    report,
+                    swarm_members,
+                )
+                .await;
                 // Display notifications alone never enter the owner's model
                 // context. Deliver reports through the reliable runtime bus,
                 // which wakes idle owners and queues reports for busy ones.

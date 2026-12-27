@@ -12,7 +12,7 @@ use super::client_comm::{
 };
 use super::client_comm_swarms::{handle_comm_list_swarms, handle_comm_set_swarm_label};
 use super::client_disconnect_cleanup::{
-    cleanup_client_connection, detach_client_attachment, detached_session_retire_grace,
+    cleanup_client_connection, detach_client_attachment, detached_session_retire_grace, is_agent,
     retire_unclaimed_detached_session,
 };
 use super::client_lifecycle_logging::{
@@ -287,182 +287,6 @@ fn server_reload_starting() -> bool {
     )
 }
 
-const ACTIVITY_DEBOUNCE_MS: u64 = 500;
-const ACTIVITY_FALLBACK_TICK_SECS: u64 = 2;
-
-fn summary_has_noteworthy_activity(summary: &crate::protocol::ProjectActivitySummary) -> bool {
-    summary.active_agents > 0
-        || summary.total_agents > 1
-        || summary.running_bg_tasks > 0
-        || summary.active_watchers > 0
-        || summary.active_runners > 0
-        || summary.attention_count > 0
-        || summary.active_runtime_note.is_some()
-}
-
-fn snapshots_semantically_equal(
-    a: &crate::protocol::ProjectActivitySnapshot,
-    b: &crate::protocol::ProjectActivitySnapshot,
-) -> bool {
-    a.project_root == b.project_root
-        && a.branch == b.branch
-        && a.summary == b.summary
-        && a.my_swarm_members == b.my_swarm_members
-        && a.subagents == b.subagents
-        && a.peer_sessions == b.peer_sessions
-        && a.swarm_plans == b.swarm_plans
-        && a.background_tasks == b.background_tasks
-        && a.runners == b.runners
-}
-
-async fn run_connection_activity_publisher(
-    ctx: super::project_activity::ProjectActivityContext,
-    client_event_tx: mpsc::UnboundedSender<ServerEvent>,
-    connection_ready: Arc<AtomicBool>,
-    subscribed: Arc<AtomicBool>,
-    session_id_slot: Arc<std::sync::RwLock<String>>,
-    fallback_wdir_slot: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
-    mut trigger_rx: mpsc::UnboundedReceiver<bool>,
-) {
-    let mut live_rx = super::live_status::subscribe_changes();
-    let mut attention_rx = super::attention_registry::subscribe_changes();
-    let mut subagent_rx = super::subagent_registry::subscribe_changes();
-    let mut bus_rx = Bus::global().subscribe();
-    let mut fallback_tick = tokio::time::interval(Duration::from_secs(ACTIVITY_FALLBACK_TICK_SECS));
-    fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    fallback_tick.tick().await;
-
-    let mut last_summary: Option<crate::protocol::ProjectActivitySummary> = None;
-    let mut last_snapshot: Option<crate::protocol::ProjectActivitySnapshot> = None;
-    let mut dirty = false;
-    let mut force_snapshot = false;
-    let debounce = tokio::time::sleep(Duration::from_millis(ACTIVITY_DEBOUNCE_MS));
-    tokio::pin!(debounce);
-
-    loop {
-        if client_event_tx.is_closed() {
-            return;
-        }
-        tokio::select! {
-            trigger = trigger_rx.recv() => {
-                let Some(want_snapshot) = trigger else {
-                    return;
-                };
-                dirty = true;
-                force_snapshot |= want_snapshot;
-                debounce.as_mut().reset(tokio::time::Instant::now());
-            }
-            res = live_rx.changed() => {
-                if res.is_err() { return; }
-                if connection_ready.load(Ordering::Relaxed) && !dirty {
-                    dirty = true;
-                    debounce.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVITY_DEBOUNCE_MS));
-                }
-            }
-            res = attention_rx.changed() => {
-                if res.is_err() { return; }
-                if connection_ready.load(Ordering::Relaxed) && !dirty {
-                    dirty = true;
-                    debounce.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVITY_DEBOUNCE_MS));
-                }
-            }
-            res = subagent_rx.changed() => {
-                if res.is_err() { return; }
-                if connection_ready.load(Ordering::Relaxed) && !dirty {
-                    dirty = true;
-                    debounce.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVITY_DEBOUNCE_MS));
-                }
-            }
-            bus_ev = bus_rx.recv() => {
-                let relevant = matches!(
-                    bus_ev,
-                    Ok(BusEvent::BackgroundTaskCompleted(_)
-                        | BusEvent::BackgroundTaskProgress(_)
-                        | BusEvent::BackgroundTaskStalled(_)
-                        | BusEvent::SwarmAwaitCompleted(_)
-                        | BusEvent::TodoUpdated(_)
-                        | BusEvent::ToolUpdated(_)
-                        | BusEvent::FileTouch(_)
-                        | BusEvent::CompactionFinished)
-                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                );
-                if matches!(bus_ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                    return;
-                }
-                if relevant && connection_ready.load(Ordering::Relaxed) && !dirty {
-                    dirty = true;
-                    debounce.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVITY_DEBOUNCE_MS));
-                }
-            }
-            _ = fallback_tick.tick() => {
-                if connection_ready.load(Ordering::Relaxed) && !dirty {
-                    dirty = true;
-                    debounce.as_mut().reset(tokio::time::Instant::now());
-                }
-            }
-            _ = &mut debounce, if dirty => {
-                dirty = false;
-                let send_forced_snapshot = std::mem::take(&mut force_snapshot);
-                if !connection_ready.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let sid = session_id_slot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let fallback_dir = fallback_wdir_slot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let snapshot = super::project_activity::build_snapshot(
-                    &ctx,
-                    (!sid.is_empty()).then_some(sid.as_str()),
-                    fallback_dir.as_deref(),
-                )
-                .await;
-
-                let is_subscribed = subscribed.load(Ordering::Relaxed);
-                let summary_changed = last_summary.as_ref() != Some(&snapshot.summary);
-                if summary_changed
-                    && (last_summary.is_some()
-                        || is_subscribed
-                        || send_forced_snapshot
-                        || summary_has_noteworthy_activity(&snapshot.summary))
-                {
-                    if client_event_tx
-                        .send(ServerEvent::ProjectActivitySummary(snapshot.summary.clone()))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    last_summary = Some(snapshot.summary.clone());
-                }
-
-                if is_subscribed {
-                    let snapshot_changed = send_forced_snapshot
-                        || last_snapshot
-                            .as_ref()
-                            .is_none_or(|prev| !snapshots_semantically_equal(prev, &snapshot));
-                    if snapshot_changed {
-                        if client_event_tx
-                            .send(ServerEvent::ProjectActivitySnapshot {
-                                id: None,
-                                snapshot: snapshot.clone(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        last_snapshot = Some(snapshot);
-                    }
-                } else {
-                    last_snapshot = None;
-                }
-            }
-        }
-    }
-}
-
 /// Format an attention summary for a tool stdin input prompt.
 fn format_stdin_attention_summary(is_password: bool, prompt: &str) -> String {
     if is_password {
@@ -580,6 +404,7 @@ pub(super) async fn silence_session_for_switch(
         fallback.set_paused(true);
     }
     let mut members = swarm_members.write().await;
+    let is_agent = is_agent(&members, old_session_id);
     if let Some(member) = members.get_mut(old_session_id) {
         member.event_txs.remove(client_connection_id);
         if let Some((_, tx)) = member.event_txs.iter().next() {
@@ -588,6 +413,8 @@ pub(super) async fn silence_session_for_switch(
             let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<ServerEvent>();
             tokio::spawn(async move { while drain_rx.recv().await.is_some() {} });
             member.event_tx = drain_tx;
+            // It works on without a window, as it did before somebody looked.
+            member.is_headless |= is_agent;
         }
     }
 }
@@ -1344,7 +1171,7 @@ pub(super) async fn handle_client(
         await_members_runtime: await_members_runtime.clone(),
         ambient_runner: super::project_activity::current_ambient_runner(),
     };
-    let activity_publisher_handle = tokio::spawn(run_connection_activity_publisher(
+    let activity_publisher_handle = tokio::spawn(super::activity_publisher::run(
         activity_ctx.clone(),
         client_event_tx.clone(),
         Arc::clone(&activity_connection_ready),
@@ -5575,7 +5402,7 @@ pub(super) async fn handle_client(
             Request::SubscribeProjectActivity { id, enabled } => {
                 activity_subscribed.store(enabled, Ordering::Relaxed);
                 if enabled {
-                    // Let `run_connection_activity_publisher` emit the single
+                    // Let `activity_publisher::run` emit the single
                     // authoritative initial snapshot so `last_summary` and
                     // `last_snapshot` stay synchronized without double-sending.
                     let _ = activity_trigger_tx.send(true);
@@ -6313,6 +6140,10 @@ mod project_activity_socket_tests;
 #[cfg(test)]
 #[path = "compaction_socket_tests.rs"]
 mod compaction_socket_tests;
+
+#[cfg(test)]
+#[path = "team_switch_tests.rs"]
+mod team_switch_tests;
 
 #[cfg(test)]
 #[path = "v1_14_socket_tests.rs"]

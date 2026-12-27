@@ -617,6 +617,19 @@ pub(super) async fn handle_comm_message(
             });
             return;
         }
+        let kind = if scope == "dm" { "message" } else { scope };
+        for board in cross_swarm_id.iter().chain([&swarm_id]) {
+            super::swarm_board::record_message(
+                board,
+                kind,
+                &from_session,
+                &target_sessions,
+                channel.as_deref(),
+                &message,
+                swarm_members,
+            )
+            .await;
+        }
         let _ = client_event_tx.send(ServerEvent::Done { id });
         crate::logging::event_info(
             "COMM_LIFECYCLE",

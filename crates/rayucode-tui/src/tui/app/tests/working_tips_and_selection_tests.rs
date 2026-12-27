@@ -197,7 +197,9 @@ fn test_tasks_display_and_status_chrome_are_drag_selectable_and_copyable() {
     );
 
     // 3. Drag-select across the notification status row (re-set after step 2's
-    //    "Copied selection" notice replaced it).
+    //    "Copied selection" notice replaced it). A second that passed since the
+    //    last frame ("1s ago") counts as flicker, and its warning would come first.
+    crate::tui::ui::clear_test_render_state_for_tests();
     app.set_status_notice("Deploy check ready");
     let notice_snap = render_and_snap(&app, &mut terminal);
     let notice_buf = terminal.backend().buffer().clone();

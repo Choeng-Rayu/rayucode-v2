@@ -6,20 +6,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{
-    AgentAttentionKind, AutonomousRunnerItem, AutonomousRunnerKind, BackgroundTaskActivityItem,
-    PeekTarget, ProjectActivitySnapshot, ProjectActivitySummary, SessionPeekPayload,
-    SubagentActivityItem, SwarmMemberStatus, SwarmPlanSummary,
+    AutonomousRunnerItem, AutonomousRunnerKind, BackgroundTaskActivityItem, PeekTarget,
+    ProjectActivitySnapshot, ProjectActivitySummary, SessionPeekPayload, SubagentActivityItem,
+    SwarmMemberStatus, SwarmPlanSummary,
 };
-use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rayucode_tui_render::activity_dashboard::{
     ActivityDashboardLayoutMetrics, ActivityDashboardRow, ActivityRowKind, ActivitySection,
     ActivityTab, DashboardInlinePrompt, count_peek_wrapped_lines,
 };
-use rayucode_tui_render::agent_activity::format_agent_live_activity;
 
 use super::{App, DisplayMessage, ProcessingStatus};
+use row_facts::*;
 
 mod footer_focus;
+mod row_facts;
+pub(crate) mod swarm_board;
 
 /// Debounce interval for `PeekSession` requests while navigating the tree.
 pub(crate) const PEEK_DEBOUNCE_DURATION: Duration = Duration::from_millis(120);
@@ -44,6 +46,12 @@ pub(crate) enum DashboardInlineAction {
     ConfirmStop {
         target: DashboardStopTarget,
         label: String,
+    },
+    /// Agents still wait for an answer that only this chat can give.
+    ConfirmOpenChat {
+        session_id: String,
+        label: String,
+        questions: usize,
     },
 }
 
@@ -78,11 +86,12 @@ pub(crate) enum DashboardRemoteAction {
     CancelBackgroundTask {
         task_id: String,
     },
+    Board(swarm_board::BoardRequest),
 }
 
 /// Owned snapshot passed across `TuiState` to `ui.rs` so rendering borrows
 /// cleanly without mutating `App`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActivityDashboardRenderData {
     pub project_name: String,
     pub branch: Option<String>,
@@ -100,6 +109,8 @@ pub struct ActivityDashboardRenderData {
     pub has_return_session: bool,
     pub inline_prompt: Option<DashboardInlinePrompt>,
     pub status_banner: Option<String>,
+    /// Set while a part of the swarm board is open. Then nothing else is drawn.
+    pub board: Option<swarm_board::BoardFrame>,
 }
 
 /// Encapsulated state for the full-screen Project Activity Dashboard on `App`.
@@ -128,6 +139,7 @@ pub(crate) struct ActivityDashboardState {
     pub pending_control_done_notices: HashMap<u64, String>,
     pub retired_control_done_ids: VecDeque<u64>,
     pub layout_metrics: Cell<ActivityDashboardLayoutMetrics>,
+    pub board: swarm_board::SwarmBoardState,
 }
 
 impl Default for ActivityDashboardState {
@@ -156,6 +168,7 @@ impl Default for ActivityDashboardState {
             pending_control_done_notices: HashMap::new(),
             retired_control_done_ids: VecDeque::new(),
             layout_metrics: Cell::new(ActivityDashboardLayoutMetrics::default()),
+            board: swarm_board::SwarmBoardState::default(),
         }
     }
 }
@@ -180,7 +193,8 @@ impl ActivityDashboardState {
     }
 
     /// Update the full project snapshot from a server push.
-    pub(crate) fn apply_snapshot(&mut self, snapshot: ProjectActivitySnapshot) {
+    pub(crate) fn apply_snapshot(&mut self, mut snapshot: ProjectActivitySnapshot) {
+        self.board.apply_snapshot(&mut snapshot);
         self.summary = snapshot.summary.clone();
         self.snapshot = Some(snapshot);
     }
@@ -249,6 +263,12 @@ impl ActivityDashboardState {
                     label: label.clone(),
                 })
             }
+            DashboardInlineAction::ConfirmOpenChat {
+                label, questions, ..
+            } => Some(DashboardInlinePrompt::ConfirmOpenChat {
+                label: label.clone(),
+                questions: *questions,
+            }),
         }
     }
 }
@@ -277,69 +297,6 @@ fn project_display_name(root: Option<&str>, working_dir: Option<&str>) -> String
         .to_string()
 }
 
-fn member_display_label(member: &SwarmMemberStatus) -> String {
-    member
-        .friendly_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| member.session_id.chars().take(8).collect())
-}
-
-fn member_needs_attention(member: &SwarmMemberStatus) -> bool {
-    if member.runtime.pending_attention.is_some()
-        || member.runtime.stalled_secs.is_some_and(|secs| secs > 0)
-    {
-        return true;
-    }
-    matches!(
-        member.status.to_ascii_lowercase().as_str(),
-        "failed" | "crashed" | "blocked" | "waiting_network"
-    )
-}
-
-fn member_is_retryable(member: &SwarmMemberStatus) -> bool {
-    if member.runtime.stalled_secs.is_some_and(|secs| secs > 0) {
-        return true;
-    }
-    if member.runtime.pending_attention.as_ref().is_some_and(|a| {
-        matches!(
-            a.kind,
-            AgentAttentionKind::Failed | AgentAttentionKind::Stalled
-        )
-    }) {
-        return true;
-    }
-    if member.runtime.live_status.as_ref().is_some_and(|ls| {
-        matches!(
-            ls.phase.to_ascii_lowercase().as_str(),
-            "failed" | "error" | "crashed" | "blocked" | "stalled"
-        )
-    }) {
-        return true;
-    }
-    matches!(
-        member.status.to_ascii_lowercase().as_str(),
-        "failed" | "error" | "crashed" | "blocked" | "stalled"
-    )
-}
-
-fn member_is_terminal_status(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed"
-            | "done"
-            | "stopped"
-            | "closed"
-            | "exited"
-            | "cancelled"
-            | "canceled"
-            | "failed"
-            | "crashed"
-    )
-}
-
 fn point_in_rect(col: u16, row: u16, rect: ratatui::layout::Rect) -> bool {
     !rect.is_empty() && col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
 }
@@ -356,145 +313,6 @@ fn sanitize_pasted_single_line(text: &str) -> String {
         })
         .filter(|c| !c.is_control())
         .collect()
-}
-
-fn subagent_needs_attention(sub: &SubagentActivityItem) -> bool {
-    matches!(
-        sub.status.to_ascii_lowercase().as_str(),
-        "failed" | "error" | "crashed"
-    )
-}
-
-fn bg_task_needs_attention(task: &BackgroundTaskActivityItem) -> bool {
-    task.stalled
-        || matches!(
-            task.status.to_ascii_lowercase().as_str(),
-            "failed" | "error"
-        )
-}
-
-fn runner_needs_attention(runner: &AutonomousRunnerItem) -> bool {
-    matches!(
-        runner.status.to_ascii_lowercase().as_str(),
-        "failed" | "error" | "blocked"
-    )
-}
-
-fn member_searchable_text(member: &SwarmMemberStatus) -> String {
-    let formatted = format_agent_live_activity(member);
-    let mut parts = vec![
-        member.session_id.as_str(),
-        member.status.as_str(),
-        formatted.summary.as_str(),
-    ];
-    if let Some(name) = member.friendly_name.as_deref() {
-        parts.push(name);
-    }
-    if let Some(task) = member.task_label.as_deref() {
-        parts.push(task);
-    }
-    if let Some(role) = member.role.as_deref() {
-        parts.push(role);
-    }
-    if let Some(detail) = member.detail.as_deref() {
-        parts.push(detail);
-    }
-    if let Some(swarm) = member.runtime.swarm_label.as_deref() {
-        parts.push(swarm);
-    }
-    if let Some(model) = member.runtime.model.as_deref() {
-        parts.push(model);
-    }
-    if let Some(attn) = member.runtime.pending_attention.as_ref() {
-        parts.push(attn.summary.as_str());
-    }
-    for file in &member.runtime.files_touched {
-        parts.push(file.as_str());
-    }
-    parts.join(" ").to_ascii_lowercase()
-}
-
-fn subagent_searchable_text(sub: &SubagentActivityItem) -> String {
-    let mut parts = vec![
-        sub.subagent_id.as_str(),
-        sub.parent_session_id.as_str(),
-        sub.kind.as_str(),
-        sub.label.as_str(),
-        sub.role.as_str(),
-        sub.status.as_str(),
-    ];
-    if let Some(ls) = sub.live_status.as_ref() {
-        if let Some(tool) = ls.tool_name.as_deref() {
-            parts.push(tool);
-        }
-        if let Some(intent) = ls.tool_intent.as_deref() {
-            parts.push(intent);
-        }
-    }
-    parts.join(" ").to_ascii_lowercase()
-}
-
-fn bg_task_searchable_text(task: &BackgroundTaskActivityItem) -> String {
-    let mut parts = vec![
-        task.task_id.as_str(),
-        task.tool_name.as_str(),
-        task.session_id.as_str(),
-        task.status.as_str(),
-    ];
-    if let Some(name) = task.display_name.as_deref() {
-        parts.push(name);
-    }
-    if let Some(owner) = task.owner_label.as_deref() {
-        parts.push(owner);
-    }
-    if let Some(label) = task.progress_label.as_deref() {
-        parts.push(label);
-    }
-    parts.join(" ").to_ascii_lowercase()
-}
-
-fn runner_searchable_text(runner: &AutonomousRunnerItem) -> String {
-    let kind_str = match runner.kind {
-        AutonomousRunnerKind::Overnight => "overnight",
-        AutonomousRunnerKind::Ambient => "ambient",
-        AutonomousRunnerKind::Reminder => "reminder",
-    };
-    let mut parts = vec![
-        runner.id.as_str(),
-        kind_str,
-        runner.title.as_str(),
-        runner.status.as_str(),
-    ];
-    if let Some(detail) = runner.detail.as_deref() {
-        parts.push(detail);
-    }
-    parts.join(" ").to_ascii_lowercase()
-}
-
-fn member_sort_rank<'a>(
-    member: &'a SwarmMemberStatus,
-    current_session_id: &str,
-) -> (u8, u8, &'a str) {
-    let is_self_or_coord = if member.session_id == current_session_id {
-        0
-    } else if member.role.as_deref() == Some("coordinator") {
-        1
-    } else {
-        2
-    };
-    let status_rank = if member_needs_attention(member) {
-        0
-    } else if rayucode_tui_render::swarm_gallery::is_active_status(&member.status) {
-        1
-    } else if matches!(
-        member.status.to_ascii_lowercase().as_str(),
-        "waiting" | "ready" | "spawned" | "idle"
-    ) {
-        2
-    } else {
-        3
-    };
-    (is_self_or_coord, status_rank, member.session_id.as_str())
 }
 
 /// Emit members in ownership-tree order with nested subagents directly beneath
@@ -843,6 +661,7 @@ fn build_rows_and_counts(
     let mut rows = Vec::new();
 
     let include_section = |section: ActivitySection| match active_tab {
+        ActivityTab::Board | ActivityTab::Agents | ActivityTab::Graph => false,
         ActivityTab::All => true,
         ActivityTab::MySwarm => section == ActivitySection::MySwarm,
         ActivityTab::Peers => section == ActivitySection::Peers,
@@ -1103,6 +922,7 @@ impl App {
                     stalled: false,
                     exit_code: None,
                     is_watcher: false,
+                    waiting_for: Vec::new(),
                 }
             })
             .collect();
@@ -1201,10 +1021,14 @@ impl App {
         self.activity_dashboard.selected_index = 0;
         self.activity_dashboard.tree_scroll = 0;
         self.activity_dashboard.status_banner = None;
+        // Going from one chat of a team to another, the line under the chat asks once.
+        let had_agents = std::mem::take(&mut self.activity_dashboard.board).had_agents();
         if was_open && self.is_remote {
             self.activity_dashboard
                 .pending_actions
                 .push_back(DashboardRemoteAction::Subscribe(true));
+        }
+        if (was_open || had_agents) && self.is_remote {
             self.activity_dashboard
                 .pending_actions
                 .push_back(DashboardRemoteAction::GetSnapshot {
@@ -1214,28 +1038,13 @@ impl App {
     }
 
     pub(crate) fn reset_activity_dashboard_on_disconnect(&mut self) {
-        self.activity_dashboard.open = false;
-        self.activity_dashboard.footer_focused = false;
-        self.activity_dashboard.inline_action = None;
-        self.activity_dashboard.filter_editing = false;
-        self.activity_dashboard.status_banner = None;
-        self.activity_dashboard.summary = ProjectActivitySummary::default();
-        self.activity_dashboard.snapshot = None;
-        self.activity_dashboard.peek = None;
-        self.activity_dashboard.peek_target_sent = None;
-        self.activity_dashboard.peek_pending_target = None;
-        self.activity_dashboard.peek_debounce_until = None;
-        self.activity_dashboard.peek_follow = true;
-        self.activity_dashboard.peek_scroll = 0;
-        self.activity_dashboard.selected_index = 0;
-        self.activity_dashboard.tree_scroll = 0;
-        self.activity_dashboard.pending_actions.clear();
-        self.activity_dashboard.pending_control_ids.clear();
-        self.activity_dashboard.pending_control_done_notices.clear();
-        self.activity_dashboard.retired_control_done_ids.clear();
-        self.activity_dashboard
-            .layout_metrics
-            .set(ActivityDashboardLayoutMetrics::default());
+        let dashboard = &mut self.activity_dashboard;
+        *dashboard = ActivityDashboardState {
+            active_tab: dashboard.active_tab,
+            filter_query: std::mem::take(&mut dashboard.filter_query),
+            collapsed_sections: std::mem::take(&mut dashboard.collapsed_sections),
+            ..Default::default()
+        };
     }
 
     pub(crate) fn resubscribe_activity_dashboard_after_reconnect(&mut self) {
@@ -1260,6 +1069,12 @@ impl App {
     }
 
     pub(crate) fn build_activity_dashboard_render_data(&self) -> ActivityDashboardRenderData {
+        if self.activity_dashboard.active_tab.is_board_part() {
+            return ActivityDashboardRenderData {
+                board: Some(self.board_frame()),
+                ..Default::default()
+            };
+        }
         let data = self.normalized_dashboard_data();
         let current_id = self.current_activity_session_id();
         let (rows, tab_counts) = build_rows_and_counts(
@@ -1296,6 +1111,7 @@ impl App {
             has_return_session: self.has_session_return_target(),
             inline_prompt: self.activity_dashboard.inline_prompt(),
             status_banner: self.activity_dashboard.status_banner.clone(),
+            board: None,
         }
     }
 
@@ -1397,8 +1213,12 @@ impl App {
     /// cleared on shrink/reorder/empty, and the currently selected target is
     /// peeked cleanly.
     pub(crate) fn sync_activity_dashboard_after_snapshot(&mut self) {
+        self.note_team();
         if !self.activity_dashboard.open {
             return;
+        }
+        if self.activity_dashboard.active_tab.is_board_part() {
+            return self.follow_chosen_agent(false);
         }
         let (rows, _) = self.activity_dashboard_rows();
         if rows.is_empty() {
@@ -1432,6 +1252,9 @@ impl App {
     }
 
     fn select_first_dashboard_item_and_peek(&mut self, debounced: bool) {
+        if self.activity_dashboard.active_tab.is_board_part() {
+            return self.enter_board_part();
+        }
         let (rows, _) = self.activity_dashboard_rows();
         if rows.is_empty() {
             self.activity_dashboard.selected_index = 0;
@@ -1450,6 +1273,9 @@ impl App {
     }
 
     fn clamp_dashboard_selection_and_peek(&mut self, debounced: bool) {
+        if self.activity_dashboard.active_tab.is_board_part() {
+            return self.follow_chosen_agent(debounced);
+        }
         let (rows, _) = self.activity_dashboard_rows();
         self.sync_tree_scroll_for_selection(rows.len());
         self.schedule_peek_for_selected_row(&rows, debounced);
@@ -1459,6 +1285,10 @@ impl App {
         let target = rows
             .get(self.activity_dashboard.selected_index)
             .and_then(|r| r.peek_target.clone());
+        self.schedule_peek(target, debounced);
+    }
+
+    fn schedule_peek(&mut self, target: Option<PeekTarget>, debounced: bool) {
         if target.is_none() {
             self.activity_dashboard.peek = None;
         }
@@ -1616,7 +1446,7 @@ impl App {
                     buffer.push_str(&cleaned);
                 }
             }
-            Some(DashboardInlineAction::ConfirmStop { .. }) | None => {}
+            _ => {}
         }
         true
     }
@@ -1627,6 +1457,9 @@ impl App {
     pub(crate) fn handle_activity_dashboard_mouse(&mut self, mouse: MouseEvent) -> bool {
         if !self.activity_dashboard.open || self.has_bottom_panel_dialog() {
             return false;
+        }
+        if self.activity_dashboard.active_tab.is_board_part() {
+            return self.handle_board_mouse(mouse);
         }
         let layout = self.activity_dashboard.layout_metrics.get();
         let in_peek = point_in_rect(mouse.column, mouse.row, layout.peek_area);
@@ -1656,9 +1489,28 @@ impl App {
                     self.clamp_dashboard_selection_and_peek(true);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let dashboard = &self.activity_dashboard;
+                if dashboard.inline_action.is_none()
+                    && let Some(tab) = layout.tab_at(
+                        dashboard.active_tab,
+                        &self.activity_dashboard_rows().1,
+                        &dashboard.filter_query,
+                        (mouse.column, mouse.row),
+                    )
+                {
+                    self.open_dashboard_tab(tab);
+                }
+            }
             _ => {}
         }
         false
+    }
+
+    pub(super) fn open_dashboard_tab(&mut self, tab: ActivityTab) {
+        self.activity_dashboard.active_tab = tab;
+        self.activity_dashboard.status_banner = None;
+        self.select_first_dashboard_item_and_peek(false);
     }
 
     /// Handle a key event while the full-screen Activity Dashboard is open.
@@ -1703,10 +1555,13 @@ impl App {
         // Alt+O opens the selected session in a separate OS terminal window (local only).
         if alt_char == Some('o') {
             let (rows, _) = self.activity_dashboard_rows();
-            if let Some(session_id) = rows
-                .get(self.activity_dashboard.selected_index)
-                .and_then(|r| r.target_session_id.clone())
-            {
+            let row = rows.get(self.activity_dashboard.selected_index);
+            let session_id = if self.activity_dashboard.active_tab.is_board_part() {
+                self.agent_in_question().map(|(session_id, _)| session_id)
+            } else {
+                row.and_then(|r| r.target_session_id.clone())
+            };
+            if let Some(session_id) = session_id {
                 self.pop_out_session_by_id(&session_id);
             } else {
                 self.activity_dashboard.status_banner =
@@ -1715,11 +1570,21 @@ impl App {
             return true;
         }
 
+        let code = match self.activity_dashboard.inline_action {
+            Some(DashboardInlineAction::Filter | DashboardInlineAction::DmInput { .. }) => code,
+            _ => swarm_board::latin_key(code),
+        };
+
         // Route active inline prompts (filter, DM input, stop confirmation).
         if self.activity_dashboard.inline_action.is_some() {
             return self.handle_dashboard_inline_action_key(code, modifiers);
         }
 
+        if self.activity_dashboard.active_tab.is_board_part()
+            && self.handle_board_key(code, modifiers)
+        {
+            return true;
+        }
         let (rows, _) = self.activity_dashboard_rows();
 
         match code {
@@ -1758,24 +1623,18 @@ impl App {
                 true
             }
             KeyCode::Tab => {
-                self.activity_dashboard.active_tab = self.activity_dashboard.active_tab.next();
-                self.activity_dashboard.status_banner = None;
-                self.select_first_dashboard_item_and_peek(false);
+                self.open_dashboard_tab(self.activity_dashboard.active_tab.next());
                 true
             }
             KeyCode::BackTab => {
-                self.activity_dashboard.active_tab = self.activity_dashboard.active_tab.prev();
-                self.activity_dashboard.status_banner = None;
-                self.select_first_dashboard_item_and_peek(false);
+                self.open_dashboard_tab(self.activity_dashboard.active_tab.prev());
                 true
             }
-            KeyCode::Char(c @ '1'..='5')
+            KeyCode::Char(c @ '1'..='8')
                 if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 if let Some(tab) = ActivityTab::from_digit(c) {
-                    self.activity_dashboard.active_tab = tab;
-                    self.activity_dashboard.status_banner = None;
-                    self.select_first_dashboard_item_and_peek(false);
+                    self.open_dashboard_tab(tab);
                 }
                 true
             }
@@ -1902,6 +1761,8 @@ impl App {
                             );
                         } else {
                             let from_session = self.current_activity_session_id();
+                            let board = &mut self.activity_dashboard.board;
+                            board.sent_by_user(&target_session_id, &trimmed);
                             self.activity_dashboard.pending_actions.push_back(
                                 DashboardRemoteAction::CommMessage {
                                     from_session,
@@ -1948,7 +1809,7 @@ impl App {
                                         .to_string(),
                                 );
                             } else {
-                                let from = self.current_activity_session_id();
+                                let from = self.team_session_id();
                                 self.activity_dashboard.pending_actions.push_back(
                                     DashboardRemoteAction::CommStop {
                                         session_id: from,
@@ -1978,6 +1839,13 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.activity_dashboard.inline_action = None;
                     self.activity_dashboard.status_banner = Some("Stop cancelled".to_string());
+                }
+                _ => {}
+            },
+            DashboardInlineAction::ConfirmOpenChat { session_id, .. } => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.switch_to_chat(session_id),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.activity_dashboard.inline_action = None;
                 }
                 _ => {}
             },
@@ -2048,14 +1916,7 @@ impl App {
                 Some("Session switching requires a connected daemon session".to_string());
             return;
         }
-        self.push_session_return_target(current);
-        self.close_activity_dashboard();
-        self.activity_dashboard
-            .pending_actions
-            .push_back(DashboardRemoteAction::SwitchSession {
-                target_session_id: target,
-                allow_takeover: false,
-            });
+        self.switch_to_chat(target);
     }
 
     fn swarm_id_for_session_target(&self, session_id: &str) -> Option<String> {
@@ -2583,9 +2444,13 @@ impl App {
     }
 }
 
-/// Handle `/activity` and `/bg` slash commands in both local and remote TUI paths.
+/// Handle `/board`, `/activity` and `/bg` slash commands in both local and remote TUI paths.
 pub(super) fn handle_activity_dashboard_command(app: &mut App, trimmed: &str) -> bool {
     match trimmed {
+        "/board" => {
+            app.open_activity_dashboard(ActivityTab::Board);
+            true
+        }
         "/activity" => {
             app.open_activity_dashboard(ActivityTab::All);
             true
@@ -2594,15 +2459,14 @@ pub(super) fn handle_activity_dashboard_command(app: &mut App, trimmed: &str) ->
             app.open_activity_dashboard(ActivityTab::BgTasks);
             true
         }
-        _ if trimmed.starts_with("/activity ") => {
-            app.push_display_message(DisplayMessage::error("Usage: /activity".to_string()));
+        _ => {
+            let name = trimmed.split_once(' ').map(|(name, _)| name);
+            let Some(name @ ("/board" | "/activity" | "/bg")) = name else {
+                return false;
+            };
+            app.push_display_message(DisplayMessage::error(format!("Usage: {name}")));
             true
         }
-        _ if trimmed.starts_with("/bg ") => {
-            app.push_display_message(DisplayMessage::error("Usage: /bg".to_string()));
-            true
-        }
-        _ => false,
     }
 }
 
@@ -2640,7 +2504,7 @@ mod tests {
         assert!(app.activity_dashboard.open);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
 
-        // /swarm is removed as a slash command (use Shift+Tab -> Orchestrator mode and /activity).
+        // /swarm is removed as a slash command (use Shift+Tab -> Orchestrator mode and /board).
         app.close_activity_dashboard();
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm on"));
@@ -2874,8 +2738,8 @@ mod tests {
         );
         app.activity_dashboard.pending_actions.clear();
 
-        // Switch to BgTasks tab (`4`), press `x` then `y` -> CancelBackgroundTask
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        // Switch to BgTasks tab (`7`), press `x` then `y` -> CancelBackgroundTask
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
@@ -3405,7 +3269,7 @@ mod tests {
         );
 
         // 6a: Peer DM in another swarm passes `to_swarm: Some("swarm_beta")` over the wire.
-        app.handle_activity_dashboard_key(KeyCode::Char('3'), KeyModifiers::NONE); // Peers tab
+        app.handle_activity_dashboard_key(KeyCode::Char('6'), KeyModifiers::NONE); // Peers tab
         app.activity_dashboard.pending_actions.clear();
         app.handle_activity_dashboard_key(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(matches!(
@@ -3469,7 +3333,7 @@ mod tests {
 
         // 6b & 6c on MySwarm tab: healthy/completed workers refuse retry; completed/failed refuse stop;
         // running worker stop completes cleanly on `ServerEvent::Done`.
-        app.handle_activity_dashboard_key(KeyCode::Char('2'), KeyModifiers::NONE); // MySwarm
+        app.handle_activity_dashboard_key(KeyCode::Char('5'), KeyModifiers::NONE); // MySwarm
         let (rows, _) = app.activity_dashboard_rows();
         let healthy_idx = rows
             .iter()
@@ -3556,7 +3420,7 @@ mod tests {
         );
 
         // 6c: BgTasks watcher and completed task refuse `x`; Runner refuses `x`.
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE); // BgTasks
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE); // BgTasks
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE); // watcher
         assert!(app.activity_dashboard.inline_action.is_none());
         assert!(
@@ -3568,7 +3432,7 @@ mod tests {
         app.handle_activity_dashboard_key(KeyCode::Down, KeyModifiers::NONE); // completed task
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
-        app.handle_activity_dashboard_key(KeyCode::Char('5'), KeyModifiers::NONE); // Runners
+        app.handle_activity_dashboard_key(KeyCode::Char('8'), KeyModifiers::NONE); // Runners
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
 
@@ -3867,7 +3731,7 @@ mod tests {
         );
 
         // Local background task cancel (`x` -> `y`) does NOT queue remote action.
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.pending_actions.is_empty());

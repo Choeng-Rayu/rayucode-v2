@@ -288,6 +288,15 @@ pub(super) async fn handle_comm_propose_plan(
     )
     .await;
 
+    super::swarm_board::open_proposal(
+        &swarm_id,
+        &req_session_id,
+        &coordinator_id,
+        &items,
+        swarm_members,
+    )
+    .await;
+
     let summary = summarize_plan_items(&items, 3);
     let notification_msg = format!(
         "Plan proposal from {} ({} items). Summary: {}. Review with communicate read key '{}'.",
@@ -535,6 +544,15 @@ pub(super) async fn handle_comm_approve_plan(
         }
     }
 
+    super::swarm_board::close_proposal(
+        &swarm_id,
+        &req_session_id,
+        &proposer_session,
+        "The plan is accepted.",
+        swarm_members,
+    )
+    .await;
+
     broadcast_swarm_plan(
         &swarm_id,
         Some("proposal_approved".to_string()),
@@ -709,6 +727,19 @@ pub(super) async fn handle_comm_reject_plan(
             swarm_context.remove(&proposal_key);
         }
     }
+
+    let answer = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reason) => format!("The plan is not accepted: {reason}"),
+        None => "The plan is not accepted.".to_string(),
+    };
+    super::swarm_board::close_proposal(
+        &swarm_id,
+        &req_session_id,
+        &proposer_session,
+        &answer,
+        swarm_members,
+    )
+    .await;
 
     let coordinator_name = {
         let members = swarm_members.read().await;

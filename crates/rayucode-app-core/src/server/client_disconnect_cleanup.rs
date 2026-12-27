@@ -485,11 +485,76 @@ impl Drop for DetachedRetireGraceGuard {
     }
 }
 
+/// Whether `session_id` started `other`, directly or through its agents.
+fn started(members: &HashMap<String, SwarmMember>, session_id: &str, other: &str) -> bool {
+    let mut current = other;
+    for _ in 0..members.len() {
+        let parent = members
+            .get(current)
+            .and_then(|member| member.report_back_to_session_id.as_deref());
+        match parent {
+            Some(parent) if parent == session_id => return other != session_id,
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Whether agents of `session_id` still work, or a window shows the chat of one of
+/// them. They report to it, and the window will come back to it.
+async fn leads_agents(
+    session_id: &str,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    client_connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+) -> bool {
+    let shown: HashSet<String> = {
+        let connections = client_connections.read().await;
+        let windows = connections
+            .values()
+            .filter(|info| !info.is_transient_observer);
+        windows.map(|info| info.session_id.clone()).collect()
+    };
+    let members = swarm_members.read().await;
+    members.values().any(|member| {
+        let ended = matches!(
+            member.status.as_str(),
+            "ready" | "completed" | "done" | "stopped" | "failed" | "crashed"
+        );
+        (!ended || shown.contains(&member.session_id))
+            && started(&members, session_id, &member.session_id)
+    })
+}
+
+/// Whether a session was started by one that is still there.
+pub(super) fn is_agent(members: &HashMap<String, SwarmMember>, session_id: &str) -> bool {
+    let parent = members
+        .get(session_id)
+        .and_then(|member| member.report_back_to_session_id.as_ref());
+    parent.is_some_and(|parent| parent != session_id && members.contains_key(parent))
+}
+
+/// Whether an idle session must stay when its window goes to another chat: it is an
+/// agent, or it leads agents. Without this the main agent lost its team as soon as
+/// its window showed the chat of an agent.
+pub(super) async fn team_needs(
+    session_id: &str,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    client_connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+) -> bool {
+    let is_agent = is_agent(&*swarm_members.read().await, session_id);
+    is_agent || leads_agents(session_id, swarm_members, client_connections).await
+}
+
+/// How often a session without a window looks whether its agents still work.
+const TEAM_CHECK: Duration = Duration::from_secs(1);
+
 /// Retire a non-headless session whose turn was detached during a cross-session
 /// `ResumeSession` switch once the turn completes and no client reattaches
 /// within `grace`. Removing the `SwarmMember` drops its headless `drain_tx`
 /// channel so the drain task exits cleanly instead of leaking until daemon
-/// restart. A summary that is still running is saved first.
+/// restart. A summary that is still running is saved first. A session stays as
+/// long as it leads agents, and through the turns that their reports start.
 #[expect(
     clippy::too_many_arguments,
     reason = "retiring an unclaimed detached session cleans up sessions, swarms, files, channels, and control registries"
@@ -513,13 +578,17 @@ pub(super) async fn retire_unclaimed_detached_session(
     grace: Duration,
 ) -> bool {
     let mut deadline = tokio::time::Instant::now() + grace;
+    let mut has_led = false;
     loop {
+        let leads = leads_agents(session_id, swarm_members, client_connections).await;
+        has_led |= leads;
+        let works = crate::turn_cancel_registry::has_active_turn(session_id);
         if client_connections
             .read()
             .await
             .values()
             .any(|info| info.session_id == session_id)
-            || crate::turn_cancel_registry::has_active_turn(session_id)
+            || (works && !has_led)
             || swarm_members
                 .read()
                 .await
@@ -528,6 +597,11 @@ pub(super) async fn retire_unclaimed_detached_session(
             || !sessions.read().await.contains_key(session_id)
         {
             return false;
+        }
+        if leads || works {
+            tokio::time::sleep(TEAM_CHECK.min(grace)).await;
+            deadline = tokio::time::Instant::now() + grace;
+            continue;
         }
         if super::live_status::is_compacting(session_id) {
             super::compaction_finish::finish_compaction(session_id, sessions, swarm_members).await;

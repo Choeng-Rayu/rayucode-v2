@@ -5,7 +5,7 @@ use super::*;
 
 impl App {
     pub(in crate::tui::app) fn has_bottom_panel_dialog(&self) -> bool {
-        self.permission_dialog.is_some()
+        (self.permission_dialog.is_some() && !self.board_has_the_answers())
             || self.question_dialog.is_some()
             || self.model_access_dialog.is_some()
     }

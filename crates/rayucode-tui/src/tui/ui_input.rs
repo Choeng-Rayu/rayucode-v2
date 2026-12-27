@@ -2334,7 +2334,7 @@ pub(super) fn draw_overscroll_status(
 /// narrow terminals.
 fn overscroll_fit_facts_with_activity(
     facts: &OverscrollFacts,
-    summary: &crate::protocol::ProjectActivitySummary,
+    summary: &impl rayucode_tui_render::swarm_tally::FooterActivity,
     has_return_session: bool,
     activity_focused: bool,
     max_width: usize,
@@ -2410,17 +2410,15 @@ fn overscroll_fit_facts_with_activity(
     // Interleave badge tier compaction (Tier 1 -> Tier 2 -> Tier 3 -> Tier 4)
     // with `OVERSCROLL_LADDER` so a wide Tier 1 badge never wipes out normal
     // session facts (git, context %, model) before compacting itself.
-    let total_tiers = badge_tiers.len();
     for (tier_idx, badge) in badge_tiers.iter().enumerate() {
         let badge_w = span_width(badge);
-        let max_step = if tier_idx + 1 >= total_tiers {
-            OVERSCROLL_LADDER.len()
-        } else {
-            match tier_idx {
-                0 => 3.min(OVERSCROLL_LADDER.len()),
-                1 => 6.min(OVERSCROLL_LADDER.len()),
-                _ => OVERSCROLL_LADDER.len(),
-            }
+        let max_step = match tier_idx {
+            _ if tier_idx + 1 >= badge_tiers.len() => OVERSCROLL_LADDER.len(),
+            // What agents do matters more than account, provider and git status.
+            0 | 1 if summary.swarm().is_some() => 8.min(OVERSCROLL_LADDER.len()),
+            0 => 3.min(OVERSCROLL_LADDER.len()),
+            1 => 6.min(OVERSCROLL_LADDER.len()),
+            _ => OVERSCROLL_LADDER.len(),
         };
         for fact_spans in &fact_steps[..=max_step] {
             if combined_width(fact_spans, badge_w) <= max_width {

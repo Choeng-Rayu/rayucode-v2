@@ -1116,6 +1116,7 @@ async fn bidirectional_permission_prompt_set_mode_and_streaming_end_to_end() {
                 description: "Run `cargo test`".to_string(),
                 input: json!({ "command": "cargo test" }),
                 risk_tier: Some("confirm".to_string()),
+                origin_session_id: None,
             },
         ] {
             w.write_all(format!("{}\n", serde_json::to_string(&ev).unwrap()).as_bytes())

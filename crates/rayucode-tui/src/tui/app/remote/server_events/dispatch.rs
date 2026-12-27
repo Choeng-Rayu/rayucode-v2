@@ -33,20 +33,22 @@ pub(in crate::tui::app) fn handle_server_event(
             description,
             risk_tier,
             input,
-            ..
+            origin_session_id,
         } => {
             app.wake_idle_hibernation_for("permission");
-            let prompt = crate::tui::app::permission_dialog::PendingPermissionPrompt {
-                session_id: session_id.clone(),
-                request_id: request_id.clone(),
-                tool_name: tool_name.clone(),
-                description: description.clone(),
-                risk_tier: risk_tier.clone(),
-                input_preview:
-                    crate::tui::app::permission_dialog::PendingPermissionPrompt::format_input_preview(
-                        input,
-                    ),
-            };
+            let mut prompt = crate::tui::app::permission_dialog::PendingPermissionPrompt::new(
+                session_id.clone(),
+                request_id.clone(),
+                tool_name.clone(),
+                description.clone(),
+                risk_tier.clone(),
+                input,
+            );
+            app.name_asking_agent(&mut prompt, origin_session_id.as_deref());
+            app.maybe_notify_needs_input(
+                "Permission needed",
+                &format!("{tool_name}: {}", prompt.description),
+            );
             if let Some(dialog) = &mut app.permission_dialog {
                 dialog.enqueue(prompt);
             } else {
@@ -54,10 +56,13 @@ pub(in crate::tui::app) fn handle_server_event(
                     crate::tui::app::permission_dialog::PermissionDialog::new(prompt),
                 );
             }
-            app.maybe_notify_needs_input(
-                "Permission needed",
-                &format!("{tool_name}: {description}"),
-            );
+            return true;
+        }
+        ServerEvent::Ack { id } if app.activity_dashboard.board.answer_arrived(*id) => {
+            app.last_stream_activity = Some(Instant::now());
+            return true;
+        }
+        ServerEvent::Error { id, message, .. } if app.board_answer_failed(*id, message) => {
             return true;
         }
         ServerEvent::Ack { id }

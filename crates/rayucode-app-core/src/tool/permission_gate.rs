@@ -878,6 +878,8 @@ impl PermissionConnection {
                     description: description.clone(),
                     input: input.clone(),
                     risk_tier,
+                    origin_session_id: (origin_session != prompt_session)
+                        .then(|| origin_session.to_string()),
                 })
                 .map_err(|_| anyhow!("Denied by user: permission client disconnected"))?;
             state.pending.insert(
@@ -904,6 +906,8 @@ impl PermissionConnection {
                 since_epoch_ms: None,
             },
         );
+        // The one that asked is not stuck, it waits for a person.
+        let _wait = crate::wait_registry::register(origin_session, "Waiting for your permission");
         let _guard = PendingPermissionGuard {
             connection: self,
             request_id,

@@ -1,5 +1,5 @@
 use super::*;
-use rayucode_protocol::SwarmMemberRuntime;
+use rayucode_protocol::{ProjectActivitySummary, SwarmMemberRuntime};
 
 fn plain_spans(spans: &[Span<'_>]) -> String {
     spans.iter().map(|s| s.content.as_ref()).collect()

@@ -29,17 +29,14 @@ impl App {
                 input,
                 ..
             } => {
-                let prompt = super::permission_dialog::PendingPermissionPrompt {
+                let prompt = super::permission_dialog::PendingPermissionPrompt::new(
                     session_id,
                     request_id,
                     tool_name,
                     description,
                     risk_tier,
-                    input_preview:
-                        super::permission_dialog::PendingPermissionPrompt::format_input_preview(
-                            &input,
-                        ),
-                };
+                    &input,
+                );
                 if let Some(dialog) = &mut self.permission_dialog {
                     dialog.enqueue(prompt);
                 } else {

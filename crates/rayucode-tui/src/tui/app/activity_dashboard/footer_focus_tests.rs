@@ -67,6 +67,7 @@ fn seed_activity_snapshot(app: &mut App) {
                 stalled: false,
                 exit_code: None,
                 is_watcher: false,
+                waiting_for: Vec::new(),
             }],
             ..Default::default()
         });

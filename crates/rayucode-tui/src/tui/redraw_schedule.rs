@@ -177,6 +177,7 @@ const FULL_FRAME_REDRAW_REASONS: &[&str] = &[
     "remote_startup",
     "status_animation",
     "swarm_spinner",
+    "dashboard_clock",
     "session_picker_spinner",
     "session_picker_preview",
 ];
@@ -210,6 +211,9 @@ pub(crate) fn current_full_frame_redraw_reason(state: &dyn TuiState) -> Option<&
     }
     if swarm_spinner_redraw_active(state) {
         return Some("swarm_spinner");
+    }
+    if dashboard_clock_active(state) {
+        return Some("dashboard_clock");
     }
     if session_picker_spinner_redraw_active(state) {
         return Some("session_picker_spinner");
@@ -322,11 +326,27 @@ pub(crate) const REDRAW_SWARM_SPINNER: Duration =
 /// not burn CPU animating a glyph nobody can see; terminal statuses render
 /// fixed glyphs and need no animation frames.
 fn swarm_spinner_redraw_active(state: &dyn TuiState) -> bool {
+    !dashboard_covers_chat(state) && agents_work_in_view(state)
+}
+
+fn agents_work_in_view(state: &dyn TuiState) -> bool {
     state.client_focused()
         && state
             .inline_swarm_members()
             .iter()
             .any(|m| rayucode_tui_render::swarm_gallery::is_active_status(&m.status))
+}
+
+/// The swarm board or a list of the dashboard is on screen instead of the chat,
+/// so no spinner and no streamed text is.
+fn dashboard_covers_chat(state: &dyn TuiState) -> bool {
+    state.activity_dashboard_open() && !state.question_active()
+}
+
+/// What moves in the dashboard are the times of agents at work. They count
+/// seconds. News from the server and keys redraw at once by themselves.
+fn dashboard_clock_active(state: &dyn TuiState) -> bool {
+    dashboard_covers_chat(state) && agents_work_in_view(state)
 }
 
 /// Whether the open `/resume` picker is showing at least one running session.
@@ -523,9 +543,18 @@ fn redraw_interval_focused_policy(
         && state.openai_reset_hint().is_none()
         && crate::build::read_build_progress().is_none()
         && !swarm_spinner_redraw_active(state)
+        && !dashboard_clock_active(state)
         && !session_picker_spinner_redraw_active(state)
     {
         return REDRAW_DEEP_IDLE;
+    }
+
+    if dashboard_covers_chat(state)
+        && (state.is_processing()
+            || !state.streaming_text().is_empty()
+            || dashboard_clock_active(state))
+    {
+        return REDRAW_PASSIVE_LIVENESS;
     }
 
     if idle_donut_paces_redraws(state, policy, animation_on_screen) {
@@ -693,6 +722,7 @@ fn periodic_redraw_required_inner(state: &dyn TuiState, include_idle_animation: 
         && state.openai_reset_hint().is_none()
         && crate::build::read_build_progress().is_none()
         && !swarm_spinner_redraw_active(state)
+        && !dashboard_clock_active(state)
         && !session_picker_spinner_redraw_active(state)
     {
         return false;
@@ -711,6 +741,11 @@ fn periodic_redraw_required_inner(state: &dyn TuiState, include_idle_animation: 
 
     if swarm_spinner_redraw_active(state) {
         record_full_frame_redraw_reason("swarm_spinner");
+        return true;
+    }
+
+    if dashboard_clock_active(state) {
+        record_full_frame_redraw_reason("dashboard_clock");
         return true;
     }
 
@@ -798,6 +833,7 @@ mod tests {
             "remote_startup",
             "status_animation",
             "swarm_spinner",
+            "dashboard_clock",
             "session_picker_spinner",
             "session_picker_preview",
         ] {

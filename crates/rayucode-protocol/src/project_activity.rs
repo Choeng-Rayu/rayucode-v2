@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{SwarmLiveStatus, SwarmMemberStatus, SwarmTodoItem};
+use crate::{SwarmLiveStatus, SwarmMemberStatus, SwarmPlanProposal, SwarmPosts, SwarmTodoItem};
 
 /// Kind of user or operator attention currently required by an agent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,6 +81,9 @@ pub struct BackgroundTaskActivityItem {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_watcher: bool,
+    /// Sessions a watcher waits for. Empty: every other agent of the swarm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
 }
 
 /// Kind of autonomous background runner tracked for the project.
@@ -152,6 +155,13 @@ pub struct ProjectActivitySnapshot {
     pub background_tasks: Vec<BackgroundTaskActivityItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runners: Vec<AutonomousRunnerItem>,
+    /// Plans of agents in the caller's swarm that wait for an answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_proposals: Vec<SwarmPlanProposal>,
+    /// What agents of the caller's swarm wrote since the last snapshot on this
+    /// connection. Absent when nothing is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posts: Option<SwarmPosts>,
     #[serde(default)]
     pub generated_at_ms: u64,
 }

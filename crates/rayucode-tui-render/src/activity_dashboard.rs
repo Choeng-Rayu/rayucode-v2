@@ -30,113 +30,16 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::agent_activity::{
     clamp_line_to_width, format_agent_live_activity, format_elapsed_compact,
-    format_subagent_live_activity, sanitize_single_line, truncate_cells_with_ellipsis,
+    format_subagent_live_activity, sanitize_single_line,
 };
+pub use crate::dashboard_tabs::ActivityTab;
+use crate::dashboard_tabs::tab_row;
+use crate::layout::point_in_rect;
 use crate::memory_tiles::split_by_display_width;
 use crate::swarm_gallery::{is_active_status, plan_progress_bar, status_accent};
 
 /// Horizontal/vertical split breakpoint (columns).
 pub const DASHBOARD_WIDE_BREAKPOINT: u16 = 110;
-
-/// Filter tabs along the top of the Project Activity Dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ActivityTab {
-    #[default]
-    All,
-    MySwarm,
-    Peers,
-    BgTasks,
-    Runners,
-}
-
-impl ActivityTab {
-    /// All tabs in display order.
-    pub const ALL: [ActivityTab; 5] = [
-        Self::All,
-        Self::MySwarm,
-        Self::Peers,
-        Self::BgTasks,
-        Self::Runners,
-    ];
-
-    /// Zero-based index into `tab_counts: [usize; 5]`.
-    pub fn index(self) -> usize {
-        match self {
-            Self::All => 0,
-            Self::MySwarm => 1,
-            Self::Peers => 2,
-            Self::BgTasks => 3,
-            Self::Runners => 4,
-        }
-    }
-
-    /// Full human-readable tab label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::MySwarm => "My Swarm",
-            Self::Peers => "Peers",
-            Self::BgTasks => "Bg Tasks",
-            Self::Runners => "Runners",
-        }
-    }
-
-    /// Compact tab label for narrow viewports.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::MySwarm => "Swarm",
-            Self::Peers => "Peers",
-            Self::BgTasks => "Bg",
-            Self::Runners => "Run",
-        }
-    }
-
-    /// Digit hotkey (`'1'`..=`'5'`).
-    pub fn digit(self) -> char {
-        match self {
-            Self::All => '1',
-            Self::MySwarm => '2',
-            Self::Peers => '3',
-            Self::BgTasks => '4',
-            Self::Runners => '5',
-        }
-    }
-
-    /// Next tab, wrapping around.
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::MySwarm,
-            Self::MySwarm => Self::Peers,
-            Self::Peers => Self::BgTasks,
-            Self::BgTasks => Self::Runners,
-            Self::Runners => Self::All,
-        }
-    }
-
-    /// Previous tab, wrapping around.
-    pub fn prev(self) -> Self {
-        match self {
-            Self::All => Self::Runners,
-            Self::MySwarm => Self::All,
-            Self::Peers => Self::MySwarm,
-            Self::BgTasks => Self::Peers,
-            Self::Runners => Self::BgTasks,
-        }
-    }
-
-    /// Map number key `'1'`..=`'5'` to a tab.
-    pub fn from_digit(ch: char) -> Option<Self> {
-        match ch {
-            '1' => Some(Self::All),
-            '2' => Some(Self::MySwarm),
-            '3' => Some(Self::Peers),
-            '4' => Some(Self::BgTasks),
-            '5' => Some(Self::Runners),
-            _ => None,
-        }
-    }
-}
 
 /// Collapsible section groups inside the Activity Tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,6 +110,11 @@ pub enum DashboardInlinePrompt {
     ConfirmStop {
         label: String,
     },
+    /// Opening another chat answers the open questions of agents with no.
+    ConfirmOpenChat {
+        label: String,
+        questions: usize,
+    },
 }
 
 /// Pure view model passed by `rayucode-tui` into [`render_activity_dashboard`].
@@ -239,12 +147,37 @@ pub struct ActivityDashboardViewModel<'a> {
 /// to the hovered pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ActivityDashboardLayoutMetrics {
+    pub tabs_area: Rect,
     pub tree_area: Rect,
     pub tree_visible_rows: usize,
     pub tree_resolved_scroll: usize,
     pub peek_area: Rect,
     pub peek_tail_height: usize,
     pub peek_wrapped_lines: usize,
+}
+
+impl ActivityDashboardLayoutMetrics {
+    /// The tab at a column and row of the screen, for clicks. The other
+    /// arguments are those that the row was drawn with.
+    pub fn tab_at(
+        &self,
+        active: ActivityTab,
+        counts: &[usize; 5],
+        filter: &str,
+        (x, y): (u16, u16),
+    ) -> Option<ActivityTab> {
+        let Rect {
+            x: left,
+            y: top,
+            width,
+            ..
+        } = self.tabs_area;
+        let tabs = tab_row(active, counts, filter, usize::from(width)).areas(left, top, width);
+        let clicked = tabs
+            .into_iter()
+            .find(|(area, _)| point_in_rect(x, y, *area));
+        clicked.map(|(_, tab)| tab)
+    }
 }
 
 /// Count the wrapped visual lines produced by `render_peek_pane` for
@@ -322,8 +255,9 @@ pub fn render_activity_dashboard(
 
     // ---- Tab bar row ----
     if y < body_bottom {
-        let tab_line = build_tab_bar_line(vm, width);
+        let tab_line = tab_row(vm.active_tab, &vm.tab_counts, vm.filter_query, width).line;
         put_clamped_line(buf, area.x, y, tab_line, width);
+        metrics.tabs_area = Rect::new(area.x, y, area.width, 1);
         y += 1;
     }
 
@@ -458,7 +392,13 @@ pub fn render_activity_dashboard(
     metrics
 }
 
-fn put_clamped_line(buf: &mut Buffer, x: u16, y: u16, line: Line<'static>, width: usize) {
+pub(crate) fn put_clamped_line(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    line: Line<'static>,
+    width: usize,
+) {
     if width == 0 {
         return;
     }
@@ -487,7 +427,11 @@ fn build_split_rule(width: usize, split_col: usize, junction: char) -> Line<'sta
 /// Place `left` on the left and `right` right-aligned within `width` display
 /// cells, truncating `left` with `…` before dropping `right`, and strictly
 /// guaranteeing final width `<= width`.
-fn align_left_and_right(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+pub(crate) fn align_left_and_right(
+    left: Line<'static>,
+    right: Line<'static>,
+    width: usize,
+) -> Line<'static> {
     if width == 0 {
         return Line::from("");
     }
@@ -654,84 +598,6 @@ fn build_plan_dag_line(plan: &SwarmPlanSummary, width: usize) -> Line<'static> {
     spans.extend(stats_line.spans);
 
     clamp_line_to_width(Line::from(spans), width)
-}
-
-fn build_tab_bar_line(vm: &ActivityDashboardViewModel<'_>, width: usize) -> Line<'static> {
-    let filter_clean = sanitize_single_line(vm.filter_query);
-    let filter_line = if !filter_clean.is_empty() {
-        Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(info_color())),
-            Span::styled(
-                truncate_cells_with_ellipsis(&filter_clean, (width / 4).max(6)),
-                Style::default()
-                    .fg(accent_color())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ])
-    } else if width >= 68 {
-        Line::from(Span::styled("Filter: /", Style::default().fg(dim_color())))
-    } else {
-        Line::from("")
-    };
-
-    let render_tabs = |mode: u8| -> Line<'static> {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (idx, tab) in ActivityTab::ALL.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::raw(if mode == 0 { "  " } else { " " }));
-            }
-            let count = vm.tab_counts[tab.index()];
-            let is_active = *tab == vm.active_tab;
-            let text = match mode {
-                0 => format!("[{}:{} ({count})]", tab.digit(), tab.label()),
-                1 => format!("[{}:{}({count})]", tab.digit(), tab.short_label()),
-                _ => {
-                    if is_active {
-                        format!("[{}:{}({count})]", tab.digit(), tab.short_label())
-                    } else {
-                        format!("{}:{count}", tab.digit())
-                    }
-                }
-            };
-            let style = if is_active {
-                Style::default()
-                    .fg(accent_color())
-                    .bg(selection_bg_color())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(dim_color())
-            };
-            spans.push(Span::styled(text, style));
-        }
-        Line::from(spans)
-    };
-
-    let filter_w = filter_line.width();
-    let budget = if filter_w > 0 {
-        width.saturating_sub(filter_w + 1)
-    } else {
-        width
-    };
-
-    let tabs_line = {
-        let full = render_tabs(0);
-        if full.width() <= budget {
-            full
-        } else {
-            let short = render_tabs(1);
-            if short.width() <= budget {
-                short
-            } else {
-                render_tabs(2)
-            }
-        }
-    };
-
-    if filter_w > 0 && tabs_line.width() + 1 + filter_w <= width {
-        align_left_and_right(tabs_line, filter_line, width)
-    } else {
-        clamp_line_to_width(tabs_line, width)
-    }
 }
 
 fn render_tree_pane(buf: &mut Buffer, area: Rect, vm: &ActivityDashboardViewModel<'_>) -> usize {
@@ -1771,6 +1637,9 @@ fn build_inline_prompt_line(prompt: &DashboardInlinePrompt, width: usize) -> Lin
             ));
             align_left_and_right(left, right, width)
         }
+        DashboardInlinePrompt::ConfirmOpenChat { .. } => {
+            crate::swarm_board::prompt_line(prompt, width)
+        }
     }
 }
 
@@ -1930,6 +1799,7 @@ mod tests {
             stalled: false,
             exit_code: None,
             is_watcher: false,
+            waiting_for: Vec::new(),
         };
         let runner = AutonomousRunnerItem {
             id: "ov-1".into(),
@@ -2090,20 +1960,6 @@ mod tests {
     }
 
     #[test]
-    fn activity_tab_navigation_and_digits() {
-        assert_eq!(ActivityTab::All.next(), ActivityTab::MySwarm);
-        assert_eq!(ActivityTab::Runners.next(), ActivityTab::All);
-        assert_eq!(ActivityTab::All.prev(), ActivityTab::Runners);
-        assert_eq!(ActivityTab::from_digit('1'), Some(ActivityTab::All));
-        assert_eq!(ActivityTab::from_digit('2'), Some(ActivityTab::MySwarm));
-        assert_eq!(ActivityTab::from_digit('3'), Some(ActivityTab::Peers));
-        assert_eq!(ActivityTab::from_digit('4'), Some(ActivityTab::BgTasks));
-        assert_eq!(ActivityTab::from_digit('5'), Some(ActivityTab::Runners));
-        assert_eq!(ActivityTab::from_digit('9'), None);
-        assert_eq!(ActivityTab::ALL.len(), 5);
-    }
-
-    #[test]
     fn renders_cleanly_across_narrow_and_wide_viewports() {
         let (summary, plan, rows, peek, context_bar) = sample_fixture();
 
@@ -2146,7 +2002,7 @@ mod tests {
                 rendered[1]
             );
             assert!(
-                rendered[2].contains("1:All"),
+                rendered[2].contains("4 All"),
                 "w={width}: Tab bar missing in row 2: {:?}",
                 rendered[2]
             );
@@ -2333,7 +2189,7 @@ mod tests {
             let chrome_lines = [
                 build_header_line(&vm, width),
                 build_plan_dag_line(&plan, width),
-                build_tab_bar_line(&vm, width),
+                tab_row(vm.active_tab, &vm.tab_counts, vm.filter_query, width).line,
                 build_action_bar_line(&vm, width),
                 build_attention_banner_line(
                     peek.attention.as_ref().unwrap(),

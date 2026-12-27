@@ -177,18 +177,7 @@ fn permission_mode_events_dialog_and_cli_shift_tab_cycle_work_without_mode_slash
     );
     assert_eq!(app.permission_mode, PermissionMode::Orchestrator);
 
-    handle_server_event(
-        &mut app,
-        ServerEvent::PermissionRequest {
-            session_id: "s1".into(),
-            request_id: "perm-1".into(),
-            tool_name: "bash".into(),
-            description: "Run tests".into(),
-            risk_tier: Some("medium".into()),
-            input: serde_json::json!({"command": "cargo test"}),
-        },
-        &mut remote,
-    );
+    handle_server_event(&mut app, permission_request("s1", "perm-1"), &mut remote);
     assert!(app.permission_dialog.is_some());
     assert!(!super::stream_watchdog_active(&app));
 
@@ -196,6 +185,18 @@ fn permission_mode_events_dialog_and_cli_shift_tab_cycle_work_without_mode_slash
     handle_server_event(&mut app, ServerEvent::Ack { id: 77 }, &mut remote);
     assert!(app.permission_dialog.is_none());
     assert!(super::stream_watchdog_active(&app));
+}
+
+fn permission_request(session_id: &str, request_id: &str) -> ServerEvent {
+    ServerEvent::PermissionRequest {
+        session_id: session_id.into(),
+        request_id: request_id.into(),
+        tool_name: "bash".into(),
+        description: "Run cargo test".into(),
+        risk_tier: Some("medium".into()),
+        input: serde_json::json!({"command": "cargo test"}),
+        origin_session_id: None,
+    }
 }
 
 #[test]
@@ -226,18 +227,7 @@ fn permission_mode_syncs_before_history_and_stale_permission_dialog_clears_relia
     let push_perm = |app: &mut crate::tui::app::App,
                      remote: &mut crate::tui::backend::RemoteConnection,
                      req_id: &str| {
-        handle_server_event(
-            app,
-            ServerEvent::PermissionRequest {
-                session_id: "s-init".into(),
-                request_id: req_id.into(),
-                tool_name: "bash".into(),
-                description: "Run cargo test".into(),
-                risk_tier: Some("medium".into()),
-                input: serde_json::json!({"command": "cargo test"}),
-            },
-            remote,
-        );
+        handle_server_event(app, permission_request("s-init", req_id), remote);
     };
 
     // Bug H regression: status bar shows permission-specific prompt wording.

@@ -72,7 +72,7 @@ Measure headless memory usage on your build with
 
 ## Key CLI & TUI Capabilities
 
-- **Interactive TUI (`rayu`)**: Cycle 5 permission modes with `Shift+Tab` (`FullManage -> Plan -> Default -> AcceptEdits -> Orchestrator`), manage live workers and background tasks in `/activity` (`Alt+N`) or `/bg`, plan/iterate with `/plan`, `/improve`, `/refactor`, and `/overnight`, review edits with `/changes` (`Alt+R`, `/keep`, `/undo`, `/redo`), and switch sessions/workspaces with `/resume`, `/workspace`, `/back` (`Alt+B`).
+- **Interactive TUI (`rayu`)**: Cycle 5 permission modes with `Shift+Tab` (`FullManage -> Plan -> Default -> AcceptEdits -> Orchestrator`), follow your agents and answer their questions on the swarm board (`/board`, `Alt+N`), manage background tasks in `/activity` or `/bg`, plan/iterate with `/plan`, `/improve`, `/refactor`, and `/overnight`, review edits with `/changes` (`Alt+R`, `/keep`, `/undo`, `/redo`), and switch sessions/workspaces with `/resume`, `/workspace`, `/back` (`Alt+B`).
 - **Headless, Daemon & Bridge Surfaces**: `rayu run [--json|--ndjson]`, persistent `rayu serve` + `rayu server <start|promote|reload|stop>`, `rayu api-bridge` (Harness API v1.21), `rayu acp` (ACP adapter), `rayu --claude-code` / `--claude-app`, and native SSH attach via `rayu --ssh <HOST>`.
 - **Tools, Extensions & Cloud**: Manage MCP servers (`rayu mcp`), Agent Skills (`rayu skills`, `/skills`), persistent memory (`rayu memory`), scheduled ambient mode (`rayu ambient`), device pairing (`rayu pair`), dictation/voice (`rayu dictate`, `/voice`), cloud session migration (`rayu cloud`), session replay (`rayu replay`), and release update channels (`rayu update --channel preview|stable`).
 
@@ -80,7 +80,7 @@ Measure headless memory usage on your build with
 
 Spawn two or more agents in the same repo, and they will automatically be managed by the server to allow native collaboration. When agent A edits a file that agent B has read (code shifting under its feet), the server notifies agent B. Agent B can ignore it if it is not relevant, or it can check the diff to make sure that it doesn't conflict. Each agent has messaging abilities, capable of DMing just one agent, broadcasting to all other agents hosted by the server, or just agents working in that repo.
 
-Agents can also spawn teammates in parallel via the built-in `swarm` runtime tool. In the TUI, switch into **Orchestrator** mode with `Shift+Tab`, monitor workers in the Project Activity Dashboard (`/activity` or `Alt+N`), configure role models with `/agents`, or edit swarm instructions via `/swarm-prompt` (the legacy `/swarm` slash command has been removed).
+Agents can also spawn teammates in parallel via the built-in `swarm` runtime tool. In the TUI, switch into **Orchestrator** mode with `Shift+Tab`, follow the workers on the swarm board (`/board` or `Alt+N`: what waits for you, what agents write to each other, what each one does, and who waits for whom), configure role models with `/agents`, or edit swarm instructions via `/swarm-prompt` (the legacy `/swarm` slash command has been removed).
 
 ## Authentication & Rayu Models
 

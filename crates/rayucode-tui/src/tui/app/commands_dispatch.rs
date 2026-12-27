@@ -23,6 +23,7 @@ pub(super) fn ssh_presentation_command(input: &str) -> bool {
                 | "/commands"
                 | "/todos"
                 | "/todo"
+                | "/board"
                 | "/activity"
                 | "/bg"
                 | "/diff"
@@ -555,6 +556,7 @@ mod tests {
             "/record cancel",
             "/feedback test",
             "/support",
+            "/board",
             "/activity",
             "/bg",
         ] {

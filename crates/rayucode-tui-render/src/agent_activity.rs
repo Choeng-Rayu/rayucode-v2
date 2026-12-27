@@ -7,8 +7,7 @@
 
 use ratatui::prelude::{Line, Modifier, Span, Style};
 use rayucode_protocol::{
-    AgentAttention, AgentAttentionKind, ProjectActivitySummary, SubagentActivityItem,
-    SwarmLiveStatus, SwarmMemberStatus,
+    AgentAttention, AgentAttentionKind, SubagentActivityItem, SwarmLiveStatus, SwarmMemberStatus,
 };
 use rayucode_tui_style::color::rgb;
 use rayucode_tui_style::theme::{
@@ -16,6 +15,8 @@ use rayucode_tui_style::theme::{
     warning_color,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::swarm_tally::{FooterActivity, footer_tiers};
 
 /// Normalized live activity summary for a single agent or subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,10 +631,8 @@ fn push_sep(spans: &mut Vec<Span<'static>>, sep: &'static str) {
 /// Single source of truth shared between the footer badge renderer and TUI
 /// keyboard focus routing so `Down`/`PageDown` can only select a badge that is
 /// actually rendered.
-pub fn has_activity_footer_badge(
-    summary: &ProjectActivitySummary,
-    has_return_session: bool,
-) -> bool {
+pub fn has_activity_footer_badge(activity: &impl FooterActivity, has_return_session: bool) -> bool {
+    let summary = activity.project();
     let bg_total = summary.running_bg_tasks + summary.active_watchers;
     let attention_n = summary
         .attention_count
@@ -644,7 +643,8 @@ pub fn has_activity_footer_badge(
         .map(sanitize_single_line)
         .is_some_and(|s| !s.is_empty());
 
-    summary.active_agents > 0
+    activity.swarm().is_some()
+        || summary.active_agents > 0
         || summary.total_agents > 0
         || bg_total > 0
         || summary.active_runners > 0
@@ -665,7 +665,7 @@ pub fn has_activity_footer_badge(
 /// - Attention (`⚠N`) has the highest priority and is NEVER dropped when
 ///   `summary.attention_count > 0` and `max_cells >= 2`.
 pub fn render_activity_footer_badge(
-    summary: &ProjectActivitySummary,
+    summary: &impl FooterActivity,
     has_return_session: bool,
     max_cells: usize,
 ) -> Vec<Span<'static>> {
@@ -677,7 +677,7 @@ pub fn render_activity_footer_badge(
 /// and `Enter` action hint on `selection_bg_color()`, while preserving strict
 /// `<= max_cells` clamping across every tier including ultra-narrow widths.
 pub fn render_activity_footer_badge_with_focus(
-    summary: &ProjectActivitySummary,
+    summary: &impl FooterActivity,
     has_return_session: bool,
     focused: bool,
     max_cells: usize,
@@ -694,7 +694,7 @@ pub fn render_activity_footer_badge_with_focus(
 /// down progressively alongside session-fact compaction rather than dropping
 /// all session facts before shrinking a wide Tier 1 badge.
 pub fn render_activity_footer_badge_tiers(
-    summary: &ProjectActivitySummary,
+    summary: &impl FooterActivity,
     has_return_session: bool,
     max_cells: usize,
 ) -> Vec<Vec<Span<'static>>> {
@@ -704,13 +704,18 @@ pub fn render_activity_footer_badge_tiers(
 /// Render all distinct compaction tiers of the project activity footer badge
 /// with optional keyboard-selection highlight (`focused`).
 pub fn render_activity_footer_badge_tiers_with_focus(
-    summary: &ProjectActivitySummary,
+    summary: &impl FooterActivity,
     has_return_session: bool,
     focused: bool,
     max_cells: usize,
 ) -> Vec<Vec<Span<'static>>> {
     if max_cells == 0 || !has_activity_footer_badge(summary, has_return_session) {
         return Vec::new();
+    }
+    let swarm = summary.swarm();
+    let summary = summary.project();
+    if let Some(tally) = swarm {
+        return footer_tiers(tally, summary, has_return_session, focused, max_cells);
     }
 
     let bg_total = summary.running_bg_tasks + summary.active_watchers;
