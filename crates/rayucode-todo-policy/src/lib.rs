@@ -887,6 +887,10 @@ pub fn auto_poke_display_summary(message: &str) -> Option<&'static str> {
 /// Todo groups are intended to name coherent goals, so the group containing the
 /// current (or latest incomplete) item is the strongest signal. Ungrouped plans
 /// fall back to the plan's user intention, then item text.
+///
+/// The lanes of a swarm's workers do not count. They are named after the
+/// workers, and the chat that started the swarm would get the name of the last
+/// one.
 pub fn derive_session_title(todos: &[TodoItem], plan: &TodoPlan) -> Option<String> {
     fn non_empty(value: Option<&str>) -> Option<String> {
         value
@@ -899,17 +903,18 @@ pub fn derive_session_title(todos: &[TodoItem], plan: &TodoPlan) -> Option<Strin
         return Some(title);
     }
 
-    let current = todos
+    let mut own = todos
         .iter()
         .rev()
+        .filter(|todo| !stages::is_lane_of_worker(todo));
+    let current = own
+        .clone()
         .find(|todo| todo.status.eq_ignore_ascii_case("in_progress"))
         .or_else(|| {
-            todos
-                .iter()
-                .rev()
+            own.clone()
                 .find(|todo| !todo.status.eq_ignore_ascii_case("completed"))
         })
-        .or_else(|| todos.last());
+        .or_else(|| own.next());
 
     if let Some(todo) = current {
         if let Some(group) = non_empty(todo.group.as_deref()) {

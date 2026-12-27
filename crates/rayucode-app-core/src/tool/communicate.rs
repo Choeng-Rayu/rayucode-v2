@@ -1267,10 +1267,11 @@ impl Tool for CommunicateTool {
                         prompt.as_deref(),
                         &{
                             let mut n = todos.len() + 1;
-                            while todos.iter().any(|t| t.id == format!("lane-{n}")) {
+                            let id = crate::todo::stages::spawned_lane_id;
+                            while todos.iter().any(|t| t.id == id(n)) {
                                 n += 1;
                             }
-                            format!("lane-{n}")
+                            id(n)
                         },
                     );
                     if updated != todos {
