@@ -1097,6 +1097,37 @@ fn session_title_uses_latest_incomplete_group_when_nothing_is_active() {
 }
 
 #[test]
+fn session_title_is_not_the_name_of_a_swarm_worker() {
+    let lane = |worker: &str| stages::ensure_spawn_lane(&[], worker, None, "", None, "lane-1").0;
+    // The chat keeps the title from its first message.
+    assert_eq!(
+        derive_session_title(&lane("Help page"), &TodoPlan::default()),
+        None
+    );
+
+    let intention = TodoPlan {
+        user_intention: Some("Open the shop this week".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        derive_session_title(&lane("Help page"), &intention).as_deref(),
+        Some("Open the shop this week")
+    );
+
+    // Lanes that were planned first and then given to a worker.
+    let mut planned = todo("Build it", "in_progress", Some("Cart"));
+    planned.assigned_to = Some("session_worker".to_string());
+    let mut requested = todo("Test it", "pending", Some("Tests"));
+    requested.lane_owner = Some(LANE_OWNER_WORKER.to_string());
+    let mut own = todo("Review it", "pending", Some("Ship the shop"));
+    own.assigned_to = Some("@self".to_string());
+    assert_eq!(
+        derive_session_title(&[own, planned, requested], &TodoPlan::default()).as_deref(),
+        Some("Ship the shop")
+    );
+}
+
+#[test]
 fn ungrouped_session_title_prefers_plan_intention_then_item_content() {
     let todos = vec![todo("Run targeted tests", "in_progress", None)];
     let plan = TodoPlan {
