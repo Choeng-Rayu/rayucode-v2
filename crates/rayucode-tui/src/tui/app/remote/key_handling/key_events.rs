@@ -89,9 +89,7 @@ pub(super) async fn handle_remote_key_internal(
     // Never intercept Enter when the full-screen Activity Dashboard owns input.
     if code == KeyCode::Enter
         && crate::tui::is_ssh_remote()
-        && !(app.activity_dashboard.open
-            && app.question_dialog.is_none()
-            && app.permission_dialog.is_none())
+        && !(app.activity_dashboard.open && !app.has_bottom_panel_dialog())
         && !app.is_footer_activity_focused()
     {
         let input = app.input.clone();
@@ -390,9 +388,9 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
 
-    // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
+    // Swarm board and lists: Alt+N toggles them globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
+        app.toggle_swarm_board();
         return Ok(());
     }
     {

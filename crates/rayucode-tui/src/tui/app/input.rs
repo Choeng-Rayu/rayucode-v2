@@ -2698,9 +2698,9 @@ pub(super) fn handle_pre_control_shortcuts(
         return true;
     }
 
-    // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
+    // Swarm board and lists: Alt+N toggles them globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
+        app.toggle_swarm_board();
         return true;
     }
     {

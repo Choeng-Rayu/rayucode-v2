@@ -2192,8 +2192,8 @@ impl crate::tui::TuiState for App {
         self.debug_force_inline_gallery || std::env::var_os("RAYU_LEGACY_SWARM_STRIP").is_some()
     }
 
-    fn project_activity_summary(&self) -> crate::protocol::ProjectActivitySummary {
-        self.effective_project_activity_summary()
+    fn project_activity_summary(&self) -> rayucode_tui_render::swarm_tally::FooterSummary {
+        self.footer_summary()
     }
 
     fn has_session_return_target(&self) -> bool {

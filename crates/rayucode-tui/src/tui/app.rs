@@ -1527,7 +1527,7 @@ pub struct App {
     swarm_panel_focused: bool,
     // Whether the focused swarm panel owns the main transcript viewport.
     swarm_panel_full_page: bool,
-    // Unified full-screen Project Activity Dashboard state (`Alt+N`, `/activity`, `/swarm`, `/bg`).
+    // Full-screen swarm board and project lists (`Alt+N`, `/board`, `/activity`, `/swarm`, `/bg`).
     activity_dashboard: activity_dashboard::ActivityDashboardState,
     // Diff display mode (cycle with /diff)
     diff_mode: crate::config::DiffDisplayMode,

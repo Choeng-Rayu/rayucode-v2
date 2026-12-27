@@ -616,7 +616,7 @@ fn widgets_render_detail_layer_without_repeating_status_line_facts() {
 #[test]
 fn overscroll_activity_footer_badge_preserves_attention_and_never_wraps() {
     let mut state = overscroll_line_state();
-    state.project_activity_summary = crate::protocol::ProjectActivitySummary {
+    state.project_activity_summary.project = crate::protocol::ProjectActivitySummary {
         active_agents: 3,
         total_agents: 4,
         running_bg_tasks: 2,
@@ -676,9 +676,24 @@ fn overscroll_activity_footer_badge_preserves_attention_and_never_wraps() {
 }
 
 #[test]
+fn a_swarm_is_summed_up_in_words_under_the_chat() {
+    let mut state = overscroll_line_state();
+    state.project_activity_summary.swarm = Some(rayucode_tui_render::swarm_tally::SwarmTally {
+        working: 3,
+        needs_you: 1,
+        ..Default::default()
+    });
+    let wide = overscroll_line_row(&state, 120);
+    let sentence = "4 agents: 3 working, 1 needs you · Alt+N board";
+    assert!(wide.trim_end().ends_with(sentence), "{wide:?}");
+    let narrow = overscroll_line_row(&state, 50);
+    assert!(narrow.contains("1 needs you"), "{narrow:?}");
+}
+
+#[test]
 fn overscroll_activity_footer_badge_highlights_when_keyboard_focused() {
     let mut state = overscroll_line_state();
-    state.project_activity_summary = crate::protocol::ProjectActivitySummary {
+    state.project_activity_summary.project = crate::protocol::ProjectActivitySummary {
         active_agents: 0,
         total_agents: 3,
         running_bg_tasks: 0,

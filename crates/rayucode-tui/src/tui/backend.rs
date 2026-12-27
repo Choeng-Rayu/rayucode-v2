@@ -408,6 +408,7 @@ pub(crate) struct ReplayRemoteState {
 mod auth;
 #[path = "backend_cloud.rs"]
 mod cloud;
+mod swarm_board;
 
 impl RemoteConnection {
     async fn verify_ssh_ready(&mut self, deadline: Duration) -> Result<()> {
@@ -2113,7 +2114,6 @@ impl RemoteConnection {
     }
 }
 
-#[path = "backend/event_state.rs"]
 mod event_state;
 
 #[cfg(test)]

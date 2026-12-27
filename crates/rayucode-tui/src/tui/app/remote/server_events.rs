@@ -965,7 +965,7 @@ fn handle_server_event_inner(
         }
         ServerEvent::Interrupted => {
             app.pending_turn_notice = None;
-            app.permission_dialog = None;
+            app.drop_permission_prompts_of_this_chat();
             if app.is_processing {
                 app.finish_turn_footer(crate::tui::TurnFooterOutcome::Interrupted);
             }
@@ -1105,7 +1105,7 @@ fn handle_server_event_inner(
                     return true;
                 }
                 app.deferred_stream_done_id = None;
-                app.permission_dialog = None;
+                app.drop_permission_prompts_of_this_chat();
                 let turn_duration_secs = app.display_turn_duration_secs();
                 app.remember_terminal_title_work();
                 if completes_resumed_turn {
@@ -2645,6 +2645,7 @@ fn handle_server_event_inner(
                 }
                 app.remote_swarm_members = members;
                 app.remote_swarm_members_received_at = Some(std::time::Instant::now());
+                app.drop_prompts_of_agents_that_ended();
                 persist_swarm_status_snapshot(app);
             } else {
                 app.remote_swarm_members.clear();
@@ -3716,7 +3717,10 @@ fn handle_server_event_inner(
             status,
             ..
         } if app.activity_dashboard.pending_control_ids.remove(&id) => {
-            let notice = format!("Task {task_id} {action}: {status}");
+            let done = &mut app.activity_dashboard.pending_control_done_notices;
+            let notice = done
+                .remove(&id)
+                .unwrap_or_else(|| format!("Task {task_id} {action}: {status}"));
             app.activity_dashboard.status_banner = Some(notice.clone());
             app.set_status_notice(notice);
             true

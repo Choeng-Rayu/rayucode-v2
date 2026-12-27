@@ -1498,9 +1498,9 @@ pub trait TuiState {
     fn legacy_passive_swarm_strip_enabled(&self) -> bool {
         false
     }
-    /// Lightweight project-scoped activity counts for the overscroll footer badge.
-    fn project_activity_summary(&self) -> crate::protocol::ProjectActivitySummary {
-        crate::protocol::ProjectActivitySummary::default()
+    /// Lightweight activity counts of the swarm and the project for the overscroll footer badge.
+    fn project_activity_summary(&self) -> rayucode_tui_render::swarm_tally::FooterSummary {
+        Default::default()
     }
     /// Whether returning to a previous session (`Alt+B` / `/back`) is available.
     fn has_session_return_target(&self) -> bool {

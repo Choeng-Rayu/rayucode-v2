@@ -1,5 +1,5 @@
 //! Keyboard focus/selection state machine for the overscroll footer activity
-//! badge (`🐝 N active · N bg · ⚠1 fail · Alt+N`).
+//! badge (`4 agents: 3 working, 1 needs you · Alt+N board`).
 //!
 //! Single shared implementation consumed by both the local TUI key path
 //! (`app/input.rs`) and the remote daemon client key path
@@ -9,12 +9,11 @@
 //! (multiline composer lines, prompt history forward, and scrolling down while
 //! scrolled up in chat). Once already at the bottom and a footer activity badge
 //! is visible, the next `Down` / `PageDown` selects the footer badge. Pressing
-//! `Enter` while selected opens the shared Project Activity Dashboard
-//! (`ActivityTab::All`) showing background tasks, watchers, subagents, swarm
-//! workers, peers, and autonomous runners.
+//! `Enter` while selected opens the swarm board if agents work for this chat,
+//! and otherwise the shared Project Activity Dashboard (`ActivityTab::All`)
+//! showing background tasks, watchers, subagents, peers, and autonomous runners.
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use rayucode_tui_render::activity_dashboard::ActivityTab;
 use rayucode_tui_render::agent_activity::has_activity_footer_badge;
 
 use crate::protocol::{SubagentActivityItem, SwarmLiveStatus};
@@ -72,8 +71,7 @@ impl App {
             return false;
         }
 
-        let summary = self.effective_project_activity_summary();
-        has_activity_footer_badge(&summary, self.has_session_return_target())
+        has_activity_footer_badge(&self.footer_summary(), self.has_session_return_target())
     }
 
     /// Return `true` when the overscroll footer activity badge is actively
@@ -97,7 +95,7 @@ impl App {
 
     /// Handle a key while the overscroll footer activity badge is focused.
     ///
-    /// - `Enter`: open the full Project Activity Dashboard (`ActivityTab::All`).
+    /// - `Enter`: open the swarm board, or the dashboard without a swarm.
     /// - `Up` / `PageUp` / `Esc`: return focus cleanly to the composer without
     ///   scrolling chat, recalling history, clearing drafts, or cancelling turns.
     /// - `Down` / `PageDown`: remain focused on the footer badge (idempotent).
@@ -120,7 +118,7 @@ impl App {
             match code {
                 KeyCode::Enter => {
                     self.activity_dashboard.footer_focused = false;
-                    self.open_activity_dashboard(ActivityTab::All);
+                    self.open_swarm_board_or_lists();
                     return true;
                 }
                 KeyCode::Up | KeyCode::PageUp | KeyCode::Esc => {

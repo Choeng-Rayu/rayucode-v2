@@ -171,7 +171,7 @@ struct TestState {
     turn_footer: Option<crate::tui::TurnFooterSnapshot>,
     justrust_status: Option<crate::tui::justrust_status::StatusRow>,
     swarm_panel_full_page: bool,
-    project_activity_summary: crate::protocol::ProjectActivitySummary,
+    project_activity_summary: rayucode_tui_render::swarm_tally::FooterSummary,
     has_session_return_target: bool,
     footer_activity_focused: bool,
 }
@@ -379,7 +379,7 @@ impl crate::tui::TuiState for TestState {
     fn legacy_passive_swarm_strip_enabled(&self) -> bool {
         true
     }
-    fn project_activity_summary(&self) -> crate::protocol::ProjectActivitySummary {
+    fn project_activity_summary(&self) -> rayucode_tui_render::swarm_tally::FooterSummary {
         self.project_activity_summary.clone()
     }
     fn has_session_return_target(&self) -> bool {

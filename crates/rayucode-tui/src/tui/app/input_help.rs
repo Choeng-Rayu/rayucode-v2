@@ -108,8 +108,11 @@ impl App {
             "catchup" => {
                 "/catchup\nOpen the Catch Up picker for finished sessions that need attention.\n\n/catchup next\nTeleport to the next session needing attention and open a Catch Up brief in the side panel.\n\n/catchup list\nAlias for opening the picker."
             }
+            "board" => {
+                "/board\nOpen the swarm board (also Alt+N while agents work for this chat).\n\n1 Board: what waits for you, and what agents write to each other.\n2 Agents: one row for each agent, with its task and what it does now.\n3 Graph: who started whom, and who waits for whom.\n\nAnswer with one key: y allow once or accept a plan, a allow for this session, n deny or reject. For an agent in trouble: r try again, x end it.\n\n↑↓ choose, ←→ choose another question, Enter read in full or live view, o open the chat of an agent, Alt+O open it in a new window, m write to it, / show only a text or an agent, f follow, Esc back."
+            }
             "activity" => {
-                "/activity\nOpen the full-screen Project Activity Dashboard on the All tab (also Alt+N).\n\nShows My Swarm & Subagents, Peer Sessions, Background Tasks & Watchers, and Autonomous Runners with live Peek inspection and quick actions (Enter switch, a attention, m DM, x stop/cancel, r retry, f follow)."
+                "/activity\nOpen the full-screen Project Activity Dashboard on the All tab (also Alt+N without agents, or key 4 on the swarm board).\n\nShows My Swarm & Subagents, Peer Sessions, Background Tasks & Watchers, and Autonomous Runners with live Peek inspection and quick actions (Enter switch, a attention, m DM, x stop/cancel, r retry, f follow)."
             }
             "bg" => {
                 "/bg\nOpen the Project Activity Dashboard focused on Background Tasks & Watchers."
