@@ -1159,6 +1159,11 @@ pub enum ServerEvent {
         input: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk_tier: Option<String>,
+        /// The agent that wants to run the tool, when it is not `session_id`
+        /// itself: agents without a window of their own ask in the chat that
+        /// started them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session_id: Option<String>,
     },
 
     /// The session's permission mode changed, from this or another attached

@@ -714,6 +714,16 @@ async fn spawn_swarm_agent_with_policy(
             agent.lock().await.name_worker_chat(label_text);
         }
     }
+    if startup_message.is_some() {
+        super::swarm_board::record_task(
+            swarm_id,
+            req_session_id,
+            &new_session_id,
+            initial_message.as_deref(),
+            swarm_members,
+        )
+        .await;
+    }
     let swarm_state = SwarmState {
         members: Arc::clone(swarm_members),
         swarms_by_id: Arc::clone(swarms_by_id),

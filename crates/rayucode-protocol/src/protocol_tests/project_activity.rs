@@ -215,6 +215,7 @@ fn project_activity_types_and_events_roundtrip() {
             stalled: false,
             exit_code: None,
             is_watcher: false,
+            waiting_for: Vec::new(),
         }],
         runners: vec![AutonomousRunnerItem {
             id: "overnight-1".into(),
@@ -228,6 +229,8 @@ fn project_activity_types_and_events_roundtrip() {
             session_id: Some("sess-overnight".into()),
             elapsed_secs: Some(2520),
         }],
+        plan_proposals: Vec::new(),
+        posts: None,
         generated_at_ms: 1_700_000_200_000,
     };
 

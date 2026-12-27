@@ -48,6 +48,7 @@ async fn session_cancel_immediately_unblocks_pending_permission_with_deny() {
                 description: "Run dangerous cmd".into(),
                 input: json!({ "command": "rm -rf /tmp/x" }),
                 risk_tier: Some("confirm".into()),
+                origin_session_id: None,
             },
         ] {
             sw.write_all(format!("{}\n", serde_json::to_string(&ev).unwrap()).as_bytes())

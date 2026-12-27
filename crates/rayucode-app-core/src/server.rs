@@ -1,4 +1,5 @@
 mod account_usage;
+mod activity_publisher;
 pub(crate) mod attention_registry;
 mod available_models_cache;
 mod available_models_dedup;
@@ -85,6 +86,7 @@ mod runtime_ssh_sessions;
 mod runtime_upgrade;
 mod socket;
 mod swarm;
+mod swarm_board;
 mod swarm_channels;
 mod swarm_labels;
 mod swarm_mutation_state;

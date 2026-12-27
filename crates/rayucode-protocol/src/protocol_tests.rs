@@ -38,6 +38,7 @@ include!("protocol_tests/misc_events.rs");
 include!("protocol_tests/randomized.rs");
 include!("protocol_tests/model_usage.rs");
 include!("protocol_tests/rayu_credits.rs");
+include!("protocol_tests/swarm_board.rs");
 #[path = "protocol_tests/project_activity.rs"]
 mod project_activity;
 #[path = "protocol_tests/turn_identity.rs"]

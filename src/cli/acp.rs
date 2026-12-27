@@ -2158,6 +2158,7 @@ impl AcpRuntime {
                     description,
                     input,
                     risk_tier,
+                    ..
                 } => {
                     let tool_call_id = mapper
                         .active_tool_id(&tool_name)

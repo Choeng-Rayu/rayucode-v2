@@ -1103,6 +1103,7 @@ impl App {
                     stalled: false,
                     exit_code: None,
                     is_watcher: false,
+                    waiting_for: Vec::new(),
                 }
             })
             .collect();

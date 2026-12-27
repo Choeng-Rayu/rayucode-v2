@@ -22,6 +22,11 @@ struct OutputTailBuffer {
     /// True when the final line in `lines` came from a `merge_snapshot` call so
     /// a subsequent direct stream line that extends it replaces it in place.
     last_line_from_merge: bool,
+    /// What the agent wrote since its last tool call, with all line breaks. At
+    /// the end of a turn this is its answer.
+    answer: String,
+    /// The next text continues `answer`.
+    answer_open: bool,
 }
 
 impl OutputTailBuffer {
@@ -58,6 +63,13 @@ impl OutputTailBuffer {
 
     fn push_stream_text(&mut self, text: &str) {
         self.has_direct_stream = true;
+        if !std::mem::replace(&mut self.answer_open, true) {
+            self.answer.clear();
+        }
+        // One byte more than a post may have tells the board that it is cut.
+        if self.answer.len() <= crate::protocol::MAX_SWARM_POST_BYTES {
+            self.answer.push_str(text);
+        }
         for ch in text.chars() {
             if ch == '\n' {
                 let line = std::mem::take(&mut self.partial);
@@ -191,6 +203,8 @@ fn notify_output_changed() {
 struct Projection {
     value: SwarmLiveStatus,
     started: Instant,
+    /// Start of the current phase or tool.
+    step_started: Instant,
     ended: Option<Instant>,
     streaming_started: Option<Instant>,
     streaming_elapsed: Duration,
@@ -211,6 +225,7 @@ impl Projection {
                 ..Default::default()
             },
             started: now,
+            step_started: now,
             ended: None,
             streaming_started: None,
             streaming_elapsed: Duration::ZERO,
@@ -297,6 +312,7 @@ impl Projection {
                     .then(|| (self.total_output as f64 * 1000.0 / elapsed.as_secs_f64()) as u64);
             }
             ServerEvent::ToolCall { name, input, .. } => {
+                self.value.tool_target = tool_target(input);
                 self.value.tool_name = Some(name.clone());
                 self.value.tool_intent = input
                     .get("intent")
@@ -322,6 +338,7 @@ impl Projection {
                     .unwrap_or_default();
                 let intent = ToolCall::intent_from_input(&input);
                 self.value.tool_intent = intent.clone();
+                self.value.tool_target = tool_target(&input);
                 self.active_tool = identity.map(|identity| {
                     (
                         now,
@@ -360,6 +377,7 @@ impl Projection {
                 }
                 self.value.tool_name = None;
                 self.value.tool_intent = None;
+                self.value.tool_target = None;
                 self.value.batch_progress = None;
                 self.value.phase = "sending".into();
             }
@@ -399,14 +417,39 @@ impl Projection {
 
     fn snapshot(&self, now: Instant) -> SwarmLiveStatus {
         let mut value = self.value.clone();
-        value.elapsed_ms = self
-            .ended
-            .unwrap_or(now)
-            .saturating_duration_since(self.started)
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
+        let since = |start: Instant| {
+            let end = self.ended.unwrap_or(now);
+            end.saturating_duration_since(start).as_millis() as u64
+        };
+        value.elapsed_ms = since(self.started);
+        value.step_ms = Some(since(self.step_started));
         value
     }
+}
+
+/// The file, command or address in the input of a tool, in one short line.
+fn tool_target(input: &serde_json::Value) -> Option<String> {
+    const MAX_CHARS: usize = 120;
+    let keys = [
+        "file_path",
+        "notebook_path",
+        "path",
+        "command",
+        "url",
+        "query",
+        "pattern",
+    ];
+    let line = keys
+        .iter()
+        .find_map(|key| input.get(key)?.as_str())?
+        .trim()
+        .lines()
+        .next()?;
+    let mut target: String = line.chars().take(MAX_CHARS).collect();
+    if line.chars().nth(MAX_CHARS).is_some() {
+        target.push('…');
+    }
+    (!target.is_empty()).then_some(target)
 }
 
 pub(super) fn begin(session_id: &str) {
@@ -418,6 +461,7 @@ pub(super) fn begin(session_id: &str) {
     buf.commit_partial();
     buf.has_direct_stream = false;
     buf.last_line_from_merge = false;
+    buf.answer.clear();
 }
 
 pub(super) fn observe(session_id: &str, event: &ServerEvent) {
@@ -429,7 +473,11 @@ pub(super) fn observe(session_id: &str, event: &ServerEvent) {
     {
         let previous = p.value.clone();
         let final_phase = p.ended.map(|ended| (ended, p.value.phase.clone()));
-        p.observe(event, Instant::now());
+        let now = Instant::now();
+        p.observe(event, now);
+        if (&previous.phase, &previous.tool_name) != (&p.value.phase, &p.value.tool_name) {
+            p.step_started = now;
+        }
         // The forwarding task can drain trailing usage after the lifecycle
         // completed. Keep those counts without reviving a stopped spinner.
         if let Some((ended, phase)) = final_phase {
@@ -487,6 +535,7 @@ pub(super) fn observe(session_id: &str, event: &ServerEvent) {
             let mut tails = OUTPUT_TAIL.lock().unwrap_or_else(|e| e.into_inner());
             let buf = tails.entry(session_id.into()).or_default();
             buf.has_direct_stream = true;
+            buf.answer.clear();
             buf.commit_partial();
             buf.push_line(tool_exec_marker.unwrap_or_else(|| format!("⚙ {name}")));
             output_updated = true;
@@ -498,6 +547,7 @@ pub(super) fn observe(session_id: &str, event: &ServerEvent) {
                 .get_mut(session_id)
             {
                 buf.partial.clear();
+                buf.answer.clear();
             }
         }
         ServerEvent::MessageEnd { .. }
@@ -506,6 +556,7 @@ pub(super) fn observe(session_id: &str, event: &ServerEvent) {
         | ServerEvent::Interrupted => {
             let mut tails = OUTPUT_TAIL.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(buf) = tails.get_mut(session_id) {
+                buf.answer_open = false;
                 buf.commit_partial();
             }
             if let ServerEvent::Error { message, .. } = inner {
@@ -615,6 +666,13 @@ pub(super) fn output_tail(session_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The answer of the agent: what it wrote after its last tool call.
+pub(super) fn last_answer(session_id: &str) -> Option<String> {
+    let tails = OUTPUT_TAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let answer = tails.get(session_id)?.answer.trim();
+    (!answer.is_empty()).then(|| answer.to_string())
+}
+
 pub(super) fn finish(session_id: &str, status: &str, reason: Option<&str>) {
     {
         let mut tails = OUTPUT_TAIL.lock().unwrap_or_else(|e| e.into_inner());
@@ -639,6 +697,7 @@ pub(super) fn finish(session_id: &str, status: &str, reason: Option<&str>) {
         p.value.phase = status.into();
         p.value.tool_name = None;
         p.value.tool_intent = None;
+        p.value.tool_target = None;
         p.value.batch_progress = None;
         p.active_tool = None;
         if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
@@ -944,6 +1003,58 @@ mod tests {
         assert_eq!(p.value.connection_type, None);
         assert_eq!(p.value.output_tps_milli, None);
         assert_eq!(p.value.tool_intent, None);
+    }
+
+    #[test]
+    fn tells_what_a_tool_works_on_and_what_was_answered() {
+        let sid = "live-status-target-test";
+        let run = |id: &str, name: &str, input: serde_json::Value| {
+            let (id, name) = (id.to_string(), name.to_string());
+            let start = (id.clone(), name.clone());
+            observe(
+                sid,
+                &ServerEvent::ToolStart {
+                    id: start.0,
+                    name: start.1,
+                },
+            );
+            let delta = input.to_string();
+            observe(
+                sid,
+                &ServerEvent::ToolInput {
+                    id: Some(id.clone()),
+                    delta,
+                },
+            );
+            observe(sid, &ServerEvent::ToolExec { id, name });
+        };
+        let say = |text: &str| observe(sid, &ServerEvent::TextDelta { text: text.into() });
+        begin(sid);
+        say("I look first.");
+        std::thread::sleep(Duration::from_millis(30));
+        run("1", "read", serde_json::json!({"file_path": "src/cart.ts"}));
+        let live = snapshot(sid).unwrap();
+        assert_eq!(live.tool_target.as_deref(), Some("src/cart.ts"));
+        assert!(live.step_ms.unwrap() + 30 <= live.elapsed_ms, "{live:?}");
+        assert_eq!(last_answer(sid), None, "that was not the answer yet");
+
+        let command = format!("echo {}\nsecond line", "x".repeat(200));
+        run("2", "bash", serde_json::json!({"command": command}));
+        let target = snapshot(sid).unwrap().tool_target.unwrap();
+        assert!(
+            target.starts_with("echo x") && target.ends_with('…'),
+            "{target}"
+        );
+        assert_eq!(target.chars().count(), 121);
+
+        say("**Done.**\n");
+        say("\n- one");
+        finish(sid, "ready", None);
+        assert_eq!(snapshot(sid).unwrap().tool_target, None);
+        assert_eq!(last_answer(sid).as_deref(), Some("**Done.**\n\n- one"));
+        begin(sid);
+        assert_eq!(last_answer(sid), None, "a new turn has no answer yet");
+        forget(sid);
     }
 
     #[test]

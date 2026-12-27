@@ -490,6 +490,7 @@ async fn project_bg_task(
         stalled: task_is_stalled(task, now).await,
         exit_code: task.exit_code,
         is_watcher: false,
+        waiting_for: Vec::new(),
     }
 }
 
@@ -535,6 +536,7 @@ fn project_await_watcher(
         stalled: false,
         exit_code: None,
         is_watcher: true,
+        waiting_for: state.requested_ids.clone(),
     }
 }
 
@@ -763,10 +765,10 @@ async fn load_ambient_and_reminder_runners(
     items
 }
 
-fn active_runtime_note(
+fn active_runtime_note<'a>(
     sessions: &SessionAgents,
     project_session_ids: &HashSet<String>,
-    members: &[SwarmMemberStatus],
+    mut members: impl Iterator<Item = &'a SwarmMemberStatus>,
 ) -> Option<String> {
     if let Some(build_progress) = super::run_blocking_io(crate::build::read_build_progress) {
         let trimmed = build_progress.trim();
@@ -778,7 +780,7 @@ fn active_runtime_note(
     let live_compacting = project_session_ids
         .iter()
         .any(|sid| super::live_status::is_compacting(sid))
-        || members.iter().any(|m| {
+        || members.any(|m| {
             m.runtime
                 .live_status
                 .as_ref()
@@ -1038,14 +1040,8 @@ pub(super) async fn build_snapshot(
     let attention_count = attentions.len();
     let primary_attention = attention_registry::highest_priority(attentions);
 
-    let mut combined_members_for_runtime: Vec<SwarmMemberStatus> = Vec::new();
-    combined_members_for_runtime.extend(my_swarm_members.iter().cloned());
-    combined_members_for_runtime.extend(peer_sessions.iter().cloned());
-    let active_runtime_note = active_runtime_note(
-        &ctx.sessions,
-        &project_session_ids,
-        &combined_members_for_runtime,
-    );
+    let everyone = my_swarm_members.iter().chain(&peer_sessions);
+    let active_runtime_note = active_runtime_note(&ctx.sessions, &project_session_ids, everyone);
 
     let summary = ProjectActivitySummary {
         active_agents,
@@ -1068,6 +1064,9 @@ pub(super) async fn build_snapshot(
         swarm_plans,
         background_tasks,
         runners,
+        plan_proposals: super::swarm_board::open_proposals(caller_swarm_id.as_deref()),
+        // Only `activity_publisher` knows what its client has already.
+        posts: None,
         generated_at_ms: now_ms,
     }
 }

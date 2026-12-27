@@ -598,6 +598,7 @@ async fn ask_worker_routes_approval_to_coordinator_client() {
         session_id,
         request_id,
         description,
+        origin_session_id,
         ..
     }) = rx.recv().await
     else {
@@ -605,10 +606,17 @@ async fn ask_worker_routes_approval_to_coordinator_client() {
     };
     assert_eq!(session_id, coordinator, "prompt shows on the coordinator");
     assert!(description.starts_with("Worker "), "{description}");
+    assert_eq!(origin_session_id.as_deref(), Some(worker.as_str()));
+    let waits = crate::wait_registry::current(&worker);
+    assert!(
+        waits.is_some(),
+        "it waits, the watchdog must not call it stuck"
+    );
     desktop
         .respond(&coordinator, &request_id, PermissionDecision::Allow)
         .unwrap();
     pending.await.unwrap().unwrap();
+    assert!(crate::wait_registry::current(&worker).is_none());
 }
 
 #[tokio::test]
