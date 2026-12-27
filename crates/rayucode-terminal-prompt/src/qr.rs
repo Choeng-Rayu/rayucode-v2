@@ -1,6 +1,6 @@
 //! Unicode QR codes for terminal login prompts (half-block glyphs, no ANSI).
 
-use qrcode::{Color, QrCode, types::QrError};
+use qrcode::{Color, EcLevel, QrCode, types::QrError};
 
 const QUIET_ZONE_WIDTH: usize = 2;
 
@@ -27,16 +27,26 @@ fn tui_qr_rendering_enabled() -> bool {
 }
 
 pub fn render_unicode_qr(data: &str) -> Result<String, QrError> {
-    let code = QrCode::new(data.as_bytes())?;
+    Ok(render(&QrCode::new(data.as_bytes())?))
+}
+
+/// As small as possible, for long links and small windows. A screen is clean,
+/// so the code does not have to survive any damage.
+pub fn render_small_qr(data: &str) -> Result<String, QrError> {
+    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::L)?;
+    Ok(render(&code))
+}
+
+fn render(code: &QrCode) -> String {
     let code_size = code.width();
     let size = code_size + QUIET_ZONE_WIDTH * 2;
     let mut out = String::new();
 
     for row in (0..size).step_by(2) {
         for col in 0..size {
-            let top = qr_color_at(&code, code_size, col, row);
+            let top = qr_color_at(code, code_size, col, row);
             let bottom = if row + 1 < size {
-                qr_color_at(&code, code_size, col, row + 1)
+                qr_color_at(code, code_size, col, row + 1)
             } else {
                 Color::Light
             };
@@ -54,7 +64,7 @@ pub fn render_unicode_qr(data: &str) -> Result<String, QrError> {
         }
     }
 
-    Ok(out)
+    out
 }
 
 fn qr_color_at(code: &QrCode, code_size: usize, col: usize, row: usize) -> Color {
@@ -146,6 +156,24 @@ mod tests {
         assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
         assert!(qr.contains('\n'));
         assert!(!qr.contains("\u{1b}["));
+    }
+
+    #[test]
+    fn small_qr_is_smaller_and_keeps_its_edge() {
+        let link = format!("rayucode://pair?v=1&k={}&n=Computer", "A".repeat(130));
+        let width = |qr: &str| qr.lines().next().unwrap().chars().count();
+        let (small, usual) = (
+            render_small_qr(&link).unwrap(),
+            render_unicode_qr(&link).unwrap(),
+        );
+        assert!(width(&small) < width(&usual));
+        assert!(small.lines().all(|line| width(line) == width(&small)));
+        assert!(small.starts_with(&" ".repeat(width(&small))));
+        assert!(
+            small
+                .lines()
+                .all(|line| line.starts_with("  ") && line.ends_with("  "))
+        );
     }
 
     #[test]

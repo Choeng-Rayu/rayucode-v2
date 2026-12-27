@@ -95,7 +95,9 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 25: `context_usage_v1` capability; `RuntimeCommand::Context` with the
 ///   argument `usage` answers with just the sizes, also during a turn; additive
 ///   `RuntimeCommand::Autocompact` and optional `ApiRequest::Compact.instructions`.
-pub const API_VERSION_MINOR: u32 = 25;
+/// - 26: `phone_v1` capability; additive `RuntimeCommand::Phone`, answered with
+///   a [`PhoneStatus`].
+pub const API_VERSION_MINOR: u32 = 26;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

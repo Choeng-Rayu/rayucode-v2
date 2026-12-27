@@ -67,6 +67,7 @@ mod lane_dispatch;
 mod lifecycle;
 pub(crate) mod live_status;
 mod live_turn;
+pub mod phone;
 mod product_isolation;
 mod provider_control;
 mod reload;
@@ -1209,6 +1210,7 @@ impl Server {
         let registry_info = self.build_registry_info();
 
         let runtime = self.runtime();
+        phone::start(&self.socket_path, &runtime).await;
         let main_handle = runtime.spawn_main_accept_loop(main_listener);
         let debug_handle = runtime.spawn_debug_accept_loop(debug_listener, server_start_time);
 
@@ -1880,13 +1882,11 @@ impl Server {
                             || live_status::any_compacting();
 
                     let keeps_telegram = supports_telegram && telegram_bridge::keeps_daemon_alive();
-                    // Claude clients reach the daemon over HTTP and cannot
-                    // restart it on demand once their profile is configured.
+                    // Claude clients and phones reach the daemon over the
+                    // network and cannot restart it on demand.
                     let keeps_claude = supports_claude && claude_listeners.strong_count() > 0;
-                    if idle_monitor_should_start(
-                        count,
-                        has_live_headless_worker || keeps_telegram || keeps_claude,
-                    ) {
+                    let is_kept = keeps_telegram || keeps_claude || phone::keeps_daemon_alive();
+                    if idle_monitor_should_start(count, has_live_headless_worker || is_kept) {
                         // No clients connected
                         if idle_since.is_none() {
                             idle_since = Some(std::time::Instant::now());

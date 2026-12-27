@@ -581,7 +581,8 @@ pub(super) async fn execute_for_product(
         | RuntimeCommand::Doctor
         | RuntimeCommand::SessionSearch
         | RuntimeCommand::Schedules
-        | RuntimeCommand::Ambient => {
+        | RuntimeCommand::Ambient
+        | RuntimeCommand::Phone => {
             return super::runtime_special_commands::execute_for_product(
                 agent,
                 command,

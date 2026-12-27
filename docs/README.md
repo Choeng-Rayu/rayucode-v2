@@ -47,6 +47,7 @@ Internal engineering, architecture, protocol, and contributor documentation for 
   - [`AUTH_CREDENTIAL_SOURCES.md`](./AUTH_CREDENTIAL_SOURCES.md) — Rayu session/API-key resolution and credential paths
   - [`HOOKS.md`](./HOOKS.md) & [`SPAWN_HOOK.md`](./SPAWN_HOOK.md) — Lifecycle hooks and terminal spawn hook
   - [`NATIVE_SSH.md`](./NATIVE_SSH.md) & [`ssh-slash-commands.md`](./ssh-slash-commands.md) — Remote SSH sessions and `/ssh` commands
+  - [`PHONE.md`](./PHONE.md) — The RayuCode phone app: pairing, rights, and the command `phone`
   - [`CLAUDE_BRIDGE.md`](./CLAUDE_BRIDGE.md) — `--claude-code` / `--claude-app` bridge
   - [`MCP_REMOTE.md`](./MCP_REMOTE.md) — Remote MCP servers and OAuth 2.1
 - **Terminal, Keybinds & Configuration:**

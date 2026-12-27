@@ -51,6 +51,7 @@ rayucode-applet-types = { path = "../rayucode-applet-types" }
 # Embeddings (local inference) live in rayucode-base; this crate forwards the
 # `embeddings` feature to rayucode-base rather than depending on rayucode-embedding.
 rayucode-harness-api = { path = "../rayucode-harness-api" }
+rayucode-phone = { path = "../rayucode-phone" }
 rayucode-productivity-core = { path = "../rayucode-productivity-core" }
 rayucode-import-core = { path = "../rayucode-import-core" }
 

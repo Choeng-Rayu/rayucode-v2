@@ -248,16 +248,13 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         )
         .await;
     }
-    if matches!(args.command, Some(Command::Mcp { .. })) {
-        let Some(Command::Mcp { action }) = args.command else {
-            unreachable!("MCP command checked above");
-        };
+    if let Some(Command::Phone(phone)) = args.command {
+        return super::phone::run(phone).await;
+    }
+    if let Some(Command::Mcp { action }) = args.command {
         return super::mcp::run(action).await;
     }
-    if matches!(args.command, Some(Command::Skills { .. })) {
-        let Some(Command::Skills { action }) = args.command else {
-            unreachable!("Skills command checked above");
-        };
+    if let Some(Command::Skills { action }) = args.command {
         return super::skills::run(action).await;
     }
     if matches!(args.command, Some(Command::Init { .. })) {
@@ -361,8 +358,8 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     }
 
     match args.command {
-        Some(Command::Telegram { .. }) => {
-            unreachable!("Telegram command handled before provider setup")
+        Some(Command::Telegram { .. } | Command::Phone(_)) => {
+            unreachable!("Telegram and phone commands handled before provider setup")
         }
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
         Some(Command::Skills { action }) => super::skills::run(action).await?,

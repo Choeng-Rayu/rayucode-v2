@@ -135,6 +135,7 @@ pub(super) fn is_lock_free(command: RuntimeCommand, args: &[String]) -> bool {
         | RuntimeCommand::SessionSearch
         | RuntimeCommand::Schedules
         | RuntimeCommand::Ambient
+        | RuntimeCommand::Phone
         | RuntimeCommand::Mcp => true,
         RuntimeCommand::Overnight => {
             // Only launching a new overnight run needs `&mut Agent` (`session_for_split`
@@ -192,6 +193,7 @@ pub(super) async fn try_execute_lock_free(
         RuntimeCommand::Background => background(&ctx.session_id, args).await,
         RuntimeCommand::Mcp => mcp(ctx, args).await,
         RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref(), ctx.client_product).await,
+        RuntimeCommand::Phone => super::phone::command(args).await,
         RuntimeCommand::Features => features(args).await,
         RuntimeCommand::Doctor => doctor(ctx, args).await,
         RuntimeCommand::SessionSearch => session_search(ctx, args).await,

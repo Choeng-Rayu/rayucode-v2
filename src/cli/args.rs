@@ -6,10 +6,12 @@ mod cloud_env;
 pub(crate) use cloud_env::CloudEnvCommand;
 mod google;
 mod mcp;
+mod model;
 mod skills;
 #[allow(unused_imports)]
 pub(crate) use google::{GoogleAccessTierArg, GoogleLoginArgs};
 pub(crate) use mcp::McpCommand;
+pub(crate) use model::ModelCommand;
 pub(crate) use skills::SkillsCommand;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -213,6 +215,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: super::telegram::TelegramCommand,
     },
+
+    /// Use the chats of this computer on your phone
+    Phone(super::phone::PhoneArgs),
 
     /// List configured MCP servers or manage remote-server OAuth credentials
     Mcp {
@@ -1168,19 +1173,6 @@ pub(crate) use cloud_sessions::*;
 #[path = "args/restart.rs"]
 mod restart;
 pub(crate) use restart::RestartCommand;
-#[derive(Subcommand, Debug)]
-pub(crate) enum ModelCommand {
-    /// List model names you can pass to -m/--model
-    List {
-        /// Emit JSON instead of plain text
-        #[arg(long)]
-        json: bool,
-
-        /// Show provider/selection summary before the list
-        #[arg(long)]
-        verbose: bool,
-    },
-}
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum SessionCommand {

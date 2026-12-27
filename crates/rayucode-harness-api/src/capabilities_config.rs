@@ -44,6 +44,9 @@ pub const COMPACTION_OUTCOME_CAPABILITY: &str = "compaction_outcome_v1";
 /// `autocompact` reads and sets the size at which chats on a model are compacted
 /// by themselves. `ApiRequest::Compact` takes `instructions`.
 pub const CONTEXT_USAGE_CAPABILITY: &str = "context_usage_v1";
+/// `phone` pairs the RayuCode phone app with this computer and answers with a
+/// [`crate::PhoneStatus`]. Works without a session.
+pub const PHONE_CAPABILITY: &str = "phone_v1";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

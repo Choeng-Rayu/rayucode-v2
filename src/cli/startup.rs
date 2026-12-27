@@ -68,6 +68,7 @@ pub async fn run() -> Result<()> {
             Some(
                 Command::Auth(super::args::AuthCommand::Import { .. })
                     | Command::Mcp { .. }
+                    | Command::Phone(_)
                     | Command::Telegram { .. }
             )
         )
@@ -78,7 +79,10 @@ pub async fn run() -> Result<()> {
         if let Some(socket) = args.socket.as_deref() {
             server::set_socket_path(socket);
         }
-        if matches!(args.command, Some(Command::Telegram { .. })) {
+        if matches!(
+            args.command,
+            Some(Command::Telegram { .. } | Command::Phone(_))
+        ) {
             logging::init();
         }
         return dispatch::run_main(args).await;
@@ -136,6 +140,7 @@ pub async fn run() -> Result<()> {
     // provider edits do not rebuild the app spine), which means base cannot
     // name their concrete types; this composition root wires them up instead.
     register_external_provider_runtimes();
+    super::phone::register_api();
 
     // Invert the legacy safety -> notifications dependency: safety raises a
     // permission request and the notifications layer (which depends on safety

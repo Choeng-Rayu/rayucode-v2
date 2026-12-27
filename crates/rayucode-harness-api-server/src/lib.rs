@@ -1185,6 +1185,7 @@ where
         rayucode_harness_api::PROJECT_INIT_CAPABILITY,
         rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY,
         rayucode_harness_api::CONTEXT_USAGE_CAPABILITY,
+        rayucode_harness_api::PHONE_CAPABILITY,
     ]
     .into_iter()
     .filter(|known| daemon_caps.iter().any(|cap| cap == known));
