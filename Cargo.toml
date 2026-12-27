@@ -20,6 +20,7 @@ members = [
     "crates/rayucode-gateway-types",
     "crates/rayucode-import-core",
     "crates/rayucode-pdf",
+    "crates/rayucode-phone",
     "crates/rayucode-logging",
     "crates/rayucode-background-types",
     "crates/rayucode-batch-types",
