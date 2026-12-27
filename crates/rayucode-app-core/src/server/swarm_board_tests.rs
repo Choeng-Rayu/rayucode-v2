@@ -133,7 +133,7 @@ fn long_texts_and_many_posts_stay_within_limits() {
         boards.post("s", say("w1", &["main"], &text), n);
     }
     // In several events for a client that was there from the start.
-    let mut seen = Vec::new();
+    let (mut seen, mut bytes) = (Vec::new(), 0);
     for round in 0.. {
         let (posts, more) = boards.new_posts("s", &mut sent);
         let size: usize = posts
@@ -142,6 +142,7 @@ fn long_texts_and_many_posts_stay_within_limits() {
             .map(|p| p.text.len())
             .sum();
         assert!(size <= MAX_SWARM_POSTS_EVENT_BYTES, "{size}");
+        bytes += size;
         seen.extend(numbers(&posts));
         if !more {
             assert!(round > 1);
@@ -149,15 +150,20 @@ fn long_texts_and_many_posts_stay_within_limits() {
         }
     }
     let last = MAX_SWARM_POSTS as u64 + 51;
-    assert_eq!(
-        seen,
-        (last - MAX_SWARM_POSTS as u64 + 1..=last).collect::<Vec<_>>()
-    );
+    let newest = |count: usize| (last - count as u64 + 1..=last).collect::<Vec<_>>();
+    assert_eq!(seen, newest(seen.len()));
+    assert!((MAX_BOARD_BYTES - 5_000..=MAX_BOARD_BYTES).contains(&bytes));
     // Only the newest for one that comes now, in reading order.
     let (posts, more) = boards.new_posts("s", &mut None);
     let now = numbers(&posts);
     assert_eq!(now.last(), Some(&last));
-    assert!(!more && now.is_sorted() && now.len() < MAX_SWARM_POSTS);
+    assert!(!more && now.is_sorted() && now.len() < seen.len());
+
+    for n in 0..last {
+        boards.post("short", say("w1", &["main"], &n.to_string()), n);
+    }
+    let (posts, _) = boards.new_posts("short", &mut None);
+    assert_eq!(numbers(&posts), newest(MAX_SWARM_POSTS));
 }
 
 #[test]

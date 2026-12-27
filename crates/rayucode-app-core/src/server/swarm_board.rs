@@ -2,7 +2,8 @@
 //!
 //! `event_history` keeps short, flattened stubs of messages. The board shows the
 //! messages themselves, so it keeps them here with their Markdown: the newest
-//! [`MAX_SWARM_POSTS`] of each swarm, each at most [`MAX_SWARM_POST_BYTES`] long.
+//! [`MAX_SWARM_POSTS`] of each swarm, each at most [`MAX_SWARM_POST_BYTES`] and
+//! together at most [`MAX_BOARD_BYTES`] long.
 //! Clients get them only while their dashboard is open, and then only what is new.
 //!
 //! In memory only: after a restart of the daemon the board starts empty.
@@ -23,6 +24,9 @@ use tokio::sync::{RwLock, watch};
 const SAME_POST_MS: u64 = 2 * 60 * 1000;
 /// Swarms with a board. The one that was quiet the longest makes room.
 const MAX_BOARDS: usize = 64;
+/// Text of all posts of one swarm. A client that comes now gets one event of it,
+/// one that was there before gets the rest in the next events.
+const MAX_BOARD_BYTES: usize = 3 * MAX_SWARM_POSTS_EVENT_BYTES;
 
 /// A post and when it was last changed.
 struct Entry {
@@ -38,6 +42,13 @@ struct Board {
     /// Grows with every new or changed post of any swarm.
     revision: u64,
     proposals: BTreeMap<String, SwarmPlanProposal>,
+}
+
+impl Board {
+    fn is_too_full(&self) -> bool {
+        let bytes = self.entries.iter().map(|entry| entry.post.text.len());
+        self.entries.len() > MAX_SWARM_POSTS || bytes.sum::<usize>() > MAX_BOARD_BYTES
+    }
 }
 
 #[derive(Default)]
@@ -126,7 +137,7 @@ impl Boards {
                 cut,
             },
         });
-        while board.entries.len() > MAX_SWARM_POSTS {
+        while board.is_too_full() {
             board.entries.pop_front();
         }
         true
