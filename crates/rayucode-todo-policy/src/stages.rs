@@ -178,6 +178,27 @@ pub fn lane_requests_worker(todo: &TodoItem) -> bool {
     todo.lane_owner.as_deref() == Some(crate::LANE_OWNER_WORKER)
 }
 
+/// The id of a lane that is created because a worker is spawned.
+pub fn spawned_lane_id(number: usize) -> String {
+    format!("{SPAWNED_LANE_PREFIX}{number}")
+}
+
+const SPAWNED_LANE_PREFIX: &str = "lane-";
+
+/// Whether a worker runs this todo's lane, or the lane was created for one. Such
+/// a lane is named after the worker.
+pub fn is_lane_of_worker(todo: &TodoItem) -> bool {
+    let is_created_for_worker = todo
+        .id
+        .strip_prefix(SPAWNED_LANE_PREFIX)
+        .is_some_and(|number| number.parse::<usize>().is_ok());
+    let is_assigned = todo
+        .assigned_to
+        .as_deref()
+        .is_some_and(|owner| owner != "@self");
+    is_created_for_worker || is_assigned || lane_requests_worker(todo)
+}
+
 /// Make `lane_owner` lane-wide: every member takes the value of the lane's
 /// first member that sets one, so adding an item to a worker lane keeps it a
 /// worker lane and a single-item edit flips the whole lane.
