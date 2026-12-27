@@ -1,11 +1,14 @@
 pub mod activity_dashboard;
 pub mod agent_activity;
 pub mod chrome;
+mod dashboard_tabs;
 pub mod design_system;
 pub mod glyphs;
 pub mod layout;
 pub mod memory_tiles;
+pub mod swarm_board;
 pub mod swarm_gallery;
+pub mod swarm_tally;
 pub mod swarm_tiles;
 
 use ratatui::prelude::{Line, Span, Style};

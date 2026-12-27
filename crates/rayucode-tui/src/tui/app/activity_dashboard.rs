@@ -843,6 +843,7 @@ fn build_rows_and_counts(
     let mut rows = Vec::new();
 
     let include_section = |section: ActivitySection| match active_tab {
+        ActivityTab::Board | ActivityTab::Agents | ActivityTab::Graph => false,
         ActivityTab::All => true,
         ActivityTab::MySwarm => section == ActivitySection::MySwarm,
         ActivityTab::Peers => section == ActivitySection::Peers,
@@ -1770,7 +1771,7 @@ impl App {
                 self.select_first_dashboard_item_and_peek(false);
                 true
             }
-            KeyCode::Char(c @ '1'..='5')
+            KeyCode::Char(c @ '1'..='8')
                 if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 if let Some(tab) = ActivityTab::from_digit(c) {
@@ -2875,8 +2876,8 @@ mod tests {
         );
         app.activity_dashboard.pending_actions.clear();
 
-        // Switch to BgTasks tab (`4`), press `x` then `y` -> CancelBackgroundTask
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        // Switch to BgTasks tab (`7`), press `x` then `y` -> CancelBackgroundTask
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
@@ -3406,7 +3407,7 @@ mod tests {
         );
 
         // 6a: Peer DM in another swarm passes `to_swarm: Some("swarm_beta")` over the wire.
-        app.handle_activity_dashboard_key(KeyCode::Char('3'), KeyModifiers::NONE); // Peers tab
+        app.handle_activity_dashboard_key(KeyCode::Char('6'), KeyModifiers::NONE); // Peers tab
         app.activity_dashboard.pending_actions.clear();
         app.handle_activity_dashboard_key(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(matches!(
@@ -3470,7 +3471,7 @@ mod tests {
 
         // 6b & 6c on MySwarm tab: healthy/completed workers refuse retry; completed/failed refuse stop;
         // running worker stop completes cleanly on `ServerEvent::Done`.
-        app.handle_activity_dashboard_key(KeyCode::Char('2'), KeyModifiers::NONE); // MySwarm
+        app.handle_activity_dashboard_key(KeyCode::Char('5'), KeyModifiers::NONE); // MySwarm
         let (rows, _) = app.activity_dashboard_rows();
         let healthy_idx = rows
             .iter()
@@ -3557,7 +3558,7 @@ mod tests {
         );
 
         // 6c: BgTasks watcher and completed task refuse `x`; Runner refuses `x`.
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE); // BgTasks
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE); // BgTasks
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE); // watcher
         assert!(app.activity_dashboard.inline_action.is_none());
         assert!(
@@ -3569,7 +3570,7 @@ mod tests {
         app.handle_activity_dashboard_key(KeyCode::Down, KeyModifiers::NONE); // completed task
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
-        app.handle_activity_dashboard_key(KeyCode::Char('5'), KeyModifiers::NONE); // Runners
+        app.handle_activity_dashboard_key(KeyCode::Char('8'), KeyModifiers::NONE); // Runners
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
 
@@ -3868,7 +3869,7 @@ mod tests {
         );
 
         // Local background task cancel (`x` -> `y`) does NOT queue remote action.
-        app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        app.handle_activity_dashboard_key(KeyCode::Char('7'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.pending_actions.is_empty());
