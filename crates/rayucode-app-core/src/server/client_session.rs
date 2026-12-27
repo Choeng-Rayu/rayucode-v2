@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
 
+use super::client_disconnect_cleanup::team_needs;
 use super::client_state::{handle_get_history, send_resume_todos, spawn_model_prefetch_update};
 use super::client_writer::write_direct_event;
 use super::swarm::notify_owner_of_unrestored_idle_workers;
@@ -1222,27 +1223,21 @@ async fn cleanup_detached_source_session_if_unused(
 ) {
     unregister_session_event_sender(swarm_members, old_session_id, client_connection_id).await;
 
-    if !remove_detached_source_if_unclaimed(
-        old_session_id,
-        client_connection_id,
-        source_agent,
-        sessions,
-        client_connections,
-    )
-    .await
+    if team_needs(old_session_id, swarm_members, client_connections).await
+        || !remove_detached_source_if_unclaimed(
+            old_session_id,
+            client_connection_id,
+            source_agent,
+            sessions,
+            client_connections,
+        )
+        .await
     {
         return;
     }
 
-    {
-        let mut agent_guard = source_agent.lock().await;
-        agent_guard.mark_closed();
-    }
-
-    {
-        let mut signals = shutdown_signals.write().await;
-        signals.remove(old_session_id);
-    }
+    source_agent.lock().await.mark_closed();
+    shutdown_signals.write().await.remove(old_session_id);
     remove_background_tool_signal(old_session_id);
     remove_session_interrupt_queue(soft_interrupt_queues, old_session_id).await;
     remove_session_channel_subscriptions(
@@ -1253,13 +1248,8 @@ async fn cleanup_detached_source_session_if_unused(
     .await;
     file_touch.clear_session(old_session_id).await;
 
-    let removed_swarm_id = {
-        let mut members = swarm_members.write().await;
-        members
-            .remove(old_session_id)
-            .and_then(|member| member.swarm_id)
-    };
-    if let Some(swarm_id) = removed_swarm_id {
+    let removed = swarm_members.write().await.remove(old_session_id);
+    if let Some(swarm_id) = removed.and_then(|member| member.swarm_id) {
         remove_session_from_swarm(
             old_session_id,
             &swarm_id,
@@ -2012,14 +2002,16 @@ pub(super) async fn handle_resume_session_with_switch_hook(
 
             unregister_session_event_sender(swarm_members, &old_session_id, client_connection_id)
                 .await;
-            let retired_source = remove_detached_source_if_unclaimed(
-                &old_session_id,
-                client_connection_id,
-                source_agent,
-                sessions,
-                client_connections,
-            )
-            .await;
+            let retired_source = !team_needs(&old_session_id, swarm_members, client_connections)
+                .await
+                && remove_detached_source_if_unclaimed(
+                    &old_session_id,
+                    client_connection_id,
+                    source_agent,
+                    sessions,
+                    client_connections,
+                )
+                .await;
             if retired_source {
                 source_agent.lock().await.mark_closed();
                 rename_shutdown_signal(shutdown_signals, &old_session_id, &session_id).await;

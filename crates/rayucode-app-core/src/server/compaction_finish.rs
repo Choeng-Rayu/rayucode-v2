@@ -7,7 +7,7 @@
 //! window that opens it is told what happened.
 
 use super::client_disconnect_cleanup::{
-    detached_session_retire_grace, retire_unclaimed_detached_session,
+    detached_session_retire_grace, retire_unclaimed_detached_session, team_needs,
 };
 use super::client_lifecycle::silence_session_for_switch;
 use super::state::fanout_live_client_event;
@@ -180,8 +180,8 @@ pub(super) struct ChatCloser {
 
 impl ChatCloser {
     /// A window went from one chat to another. The old chat stayed open if it
-    /// was being summarized: save that first, then close it, unless another
-    /// window shows it by then.
+    /// was being summarized or if its team needs it: wait for that, then close it,
+    /// unless another window shows it by then.
     pub(super) async fn after_switch(
         &self,
         left: LeavingChat,
@@ -192,8 +192,10 @@ impl ChatCloser {
     ) {
         let chat = left.session_id;
         // It may also have started between the first look and the switch.
-        let compacting = left.compacting || super::live_status::is_compacting(&chat);
-        if !compacting || chat == shown_session {
+        let stayed_open = left.compacting
+            || super::live_status::is_compacting(&chat)
+            || team_needs(&chat, &self.swarm_members, &self.client_connections).await;
+        if !stayed_open || chat == shown_session {
             return;
         }
         silence_session_for_switch(&chat, connection_id, event_tx, None, &self.swarm_members).await;

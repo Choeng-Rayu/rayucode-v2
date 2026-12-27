@@ -56,13 +56,13 @@ impl Provider for SummaryAi {
     }
 }
 
-struct Home {
+pub(super) struct Home {
     dir: tempfile::TempDir,
     previous: [(&'static str, Option<std::ffi::OsString>); 2],
 }
 
 impl Home {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let previous = ["RAYU_HOME", "RAYU_RUNTIME_DIR"].map(|name| (name, std::env::var_os(name)));
         for (name, _) in &previous {
@@ -83,10 +83,10 @@ impl Drop for Home {
     }
 }
 
-struct Server {
+pub(super) struct Server {
     ai: SummaryAi,
-    sessions: SessionAgents,
-    members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    pub(super) sessions: SessionAgents,
+    pub(super) members: Arc<RwLock<HashMap<String, SwarmMember>>>,
     connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
     shutdown_signals: Arc<RwLock<HashMap<String, InterruptSignal>>>,
     soft_interrupts: SessionInterruptQueues,
@@ -94,7 +94,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(home: &Home, answer: Result<&'static str, &'static str>) -> Self {
+    pub(super) fn new(home: &Home, answer: Result<&'static str, &'static str>) -> Self {
         let work_dir = home.dir.path().join("project");
         std::fs::create_dir_all(&work_dir).unwrap();
         Self {
@@ -112,8 +112,12 @@ impl Server {
         }
     }
 
+    pub(super) fn provider(&self) -> Arc<dyn Provider> {
+        Arc::new(self.ai.clone())
+    }
+
     /// A chat on disk with `turns` messages.
-    fn chat(&self, name: &str, turns: usize) -> String {
+    pub(super) fn chat(&self, name: &str, turns: usize) -> String {
         // Unseen results are kept per process, so ids must differ per test.
         let id = format!("{name}-{}", uuid::Uuid::new_v4());
         let mut session = Session::create_with_id(id.clone(), None, Some(format!("Chat {name}")));
@@ -136,14 +140,13 @@ impl Server {
     }
 
     /// A window that shows `chat`.
-    async fn window(&self, chat: &str) -> Window {
+    pub(super) async fn window(&self, chat: &str) -> Window {
         let (server_stream, client_stream) = crate::transport::Stream::pair().unwrap();
-        let provider: Arc<dyn Provider> = Arc::new(self.ai.clone());
         let task = tokio::spawn(handle_client(
             server_stream,
             Arc::clone(&self.sessions),
             broadcast::channel(8).0,
-            provider,
+            self.provider(),
             Arc::new(RwLock::new(false)),
             Arc::new(RwLock::new(String::new())),
             Arc::new(RwLock::new(0usize)),
@@ -190,12 +193,12 @@ impl Server {
         self.ai.answers.add_permits(1);
     }
 
-    async fn is_open(&self, chat: &str) -> bool {
+    pub(super) async fn is_open(&self, chat: &str) -> bool {
         self.sessions.read().await.contains_key(chat)
             || self.members.read().await.contains_key(chat)
     }
 
-    async fn closes(&self, chat: &str) {
+    pub(super) async fn closes(&self, chat: &str) {
         within(async {
             while self.is_open(chat).await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -205,7 +208,7 @@ impl Server {
     }
 }
 
-struct Window {
+pub(super) struct Window {
     reader: BufReader<ReadHalf>,
     writer: WriteHalf,
     task: tokio::task::JoinHandle<Result<()>>,
@@ -231,13 +234,13 @@ impl Window {
             .await;
     }
 
-    async fn show(&mut self, chat: &str) {
+    pub(super) async fn show(&mut self, chat: &str) {
         self.request(json!({"type": "resume_session", "session_id": chat}))
             .await;
     }
 
     /// The way Desktop and VS Code open another chat on the same connection.
-    async fn attach(&mut self, chat: &str) {
+    pub(super) async fn attach(&mut self, chat: &str) {
         self.request(json!({"type": "subscribe", "target_session_id": chat}))
             .await;
     }
@@ -335,7 +338,7 @@ fn saved_summary(chat: &str) -> Option<String> {
     Some(state.summary_text)
 }
 
-fn short_grace() -> super::super::client_disconnect_cleanup::DetachedRetireGraceGuard {
+pub(super) fn short_grace() -> super::super::client_disconnect_cleanup::DetachedRetireGraceGuard {
     super::super::client_disconnect_cleanup::DetachedRetireGraceGuard::set(Duration::from_millis(
         50,
     ))

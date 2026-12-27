@@ -12,7 +12,7 @@ use super::client_comm::{
 };
 use super::client_comm_swarms::{handle_comm_list_swarms, handle_comm_set_swarm_label};
 use super::client_disconnect_cleanup::{
-    cleanup_client_connection, detach_client_attachment, detached_session_retire_grace,
+    cleanup_client_connection, detach_client_attachment, detached_session_retire_grace, is_agent,
     retire_unclaimed_detached_session,
 };
 use super::client_lifecycle_logging::{
@@ -404,6 +404,7 @@ pub(super) async fn silence_session_for_switch(
         fallback.set_paused(true);
     }
     let mut members = swarm_members.write().await;
+    let is_agent = is_agent(&members, old_session_id);
     if let Some(member) = members.get_mut(old_session_id) {
         member.event_txs.remove(client_connection_id);
         if let Some((_, tx)) = member.event_txs.iter().next() {
@@ -412,6 +413,8 @@ pub(super) async fn silence_session_for_switch(
             let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<ServerEvent>();
             tokio::spawn(async move { while drain_rx.recv().await.is_some() {} });
             member.event_tx = drain_tx;
+            // It works on without a window, as it did before somebody looked.
+            member.is_headless |= is_agent;
         }
     }
 }
@@ -6137,6 +6140,10 @@ mod project_activity_socket_tests;
 #[cfg(test)]
 #[path = "compaction_socket_tests.rs"]
 mod compaction_socket_tests;
+
+#[cfg(test)]
+#[path = "team_switch_tests.rs"]
+mod team_switch_tests;
 
 #[cfg(test)]
 #[path = "v1_14_socket_tests.rs"]
