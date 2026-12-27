@@ -1015,40 +1015,6 @@ async fn transient_502_bad_gateway_retries_and_succeeds() {
 }
 
 #[tokio::test]
-async fn transient_504_exhausts_bounded_attempts_and_preserves_gateway_error() {
-    let test = test_env();
-    let (address, server) = spawn_mock(vec![
-        (
-            "504 Gateway Timeout",
-            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
-        ),
-        (
-            "504 Gateway Timeout",
-            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
-        ),
-        (
-            "504 Gateway Timeout",
-            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
-        ),
-    ]);
-    let provider = api_key_provider(&test, address);
-    let error = match provider.complete(&user_message("hi"), &[], "", None).await {
-        Err(error) => error,
-        Ok(_) => panic!("exhausted 504 must surface"),
-    };
-    let shown = format!("{error:#}");
-    assert!(shown.contains("HTTP 504"), "{shown}");
-    assert!(shown.contains("request_id: rv2_"), "{shown}");
-    assert!(
-        error
-            .chain()
-            .any(|cause| cause.is::<rayucode_base::rayu::RayuGatewayError>()),
-        "RayuGatewayError must remain downcastable on the error chain"
-    );
-    assert_eq!(server.join().unwrap().len(), retry::MAX_ATTEMPTS as usize);
-}
-
-#[tokio::test]
 async fn transport_error_after_message_end_does_not_replay() {
     let open: retry::OpenFn =
         Arc::new(|_| -> RetryFuture { panic!("a finished message must not be replayed") });
@@ -1064,6 +1030,7 @@ async fn transport_error_after_message_end_does_not_replay() {
         ]),
         open,
         1,
+        None,
     );
     let items: Vec<_> = stream.collect().await;
     assert_eq!(items.len(), 2);
@@ -1816,4 +1783,5 @@ async fn rayu_discount_percent_formats_once_survives_legacy_roundtrip_and_refres
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
+mod gateway_outage;
 mod part_02;

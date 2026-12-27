@@ -19,7 +19,9 @@ use rayucode_provider_core::EventStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Total attempts per logical request, including the first.
+/// Total attempts per logical request, including the first. Tries that wait out
+/// capacity, an outage or a lost connection have limits of their own and do not
+/// count.
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
 /// Longest total time spent waiting out gateway capacity answers (429/503)
@@ -33,6 +35,16 @@ pub(crate) const CAPACITY_BUDGET: Duration = Duration::from_secs(120);
 /// Overridable via `RAYU_CONNECTIVITY_RECOVERY_WINDOW_SECS`.
 pub(crate) const DEFAULT_CONNECTIVITY_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
 pub(crate) const CONNECTIVITY_RECOVERY_WINDOW_ENV: &str = "RAYU_CONNECTIVITY_RECOVERY_WINDOW_SECS";
+
+/// Longest time spent waiting out a gateway outage (502, 504 or Cloudflare
+/// 520-524, see [`TransientGatewayError`]) before any output. A budget of time,
+/// not of tries: it starts with the first such failure, and both the waits and
+/// the time later tries take to fail use it up. Tracked independently of
+/// [`CAPACITY_BUDGET`] and the connectivity window.
+pub(crate) const OUTAGE_BUDGET: Duration = Duration::from_secs(90);
+
+/// Longest single wait between two tries during a gateway outage.
+const OUTAGE_MAX_WAIT: Duration = Duration::from_secs(15);
 
 /// Wait used when a capacity answer carries no `Retry-After`.
 const CAPACITY_DEFAULT_WAIT: Duration = Duration::from_secs(3);
@@ -251,8 +263,9 @@ fn credential_refresh_wait(error: &anyhow::Error) -> Option<Duration> {
 
 /// Wraps a [`rayucode_base::rayu::RayuGatewayError`] for transient upstream
 /// statuses (`502`, `504`, Cloudflare `520..=524`) so `open_with_retry` and
-/// `State::replay` can replay it within `MAX_ATTEMPTS` while preserving the
-/// underlying [`rayucode_base::rayu::RayuGatewayError`] on the error chain.
+/// `State::replay` can replay it, within [`OUTAGE_BUDGET`] before any output and
+/// within `MAX_ATTEMPTS` after it, while preserving the underlying
+/// [`rayucode_base::rayu::RayuGatewayError`] on the error chain.
 #[derive(Debug)]
 pub(crate) struct TransientGatewayError(pub(crate) rayucode_base::rayu::RayuGatewayError);
 
@@ -309,6 +322,11 @@ fn capacity_wait(error: &anyhow::Error) -> Option<Duration> {
         .chain()
         .find_map(|e| e.downcast_ref::<CapacityError>())
         .map(CapacityError::wait)
+}
+
+/// Whether the gateway, or the provider behind it, is down for the moment.
+fn is_gateway_outage(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<TransientGatewayError>())
 }
 
 /// Opens one full attempt (credential lookup, send, 401 refresh) using the
@@ -403,12 +421,15 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(base_ms + jitter_fraction_ms(base_ms, attempt))
 }
 
+/// The wait before retry 0, 1, 2, ...: 1s, 2s, 4s, ..., up to `max_wait`, plus jitter.
+fn growing_backoff(retry: u32, max_wait: Duration) -> Duration {
+    let base_ms = (1_000u64 << retry.min(4)).min(max_wait.as_millis() as u64);
+    Duration::from_millis(base_ms + jitter_fraction_ms(base_ms, retry + 1))
+}
+
 fn connectivity_backoff(connectivity_attempt: u32, window: Duration) -> Duration {
-    let shift = connectivity_attempt.min(4);
-    let base_ms = (1_000u64 << shift).min(10_000);
-    let window_cap_ms = (window.as_millis() as u64 / 8).max(50);
-    let capped_base = base_ms.min(window_cap_ms);
-    Duration::from_millis(capped_base + jitter_fraction_ms(capped_base, connectivity_attempt + 1))
+    let max_wait = (window / 8).clamp(Duration::from_millis(50), Duration::from_secs(10));
+    growing_backoff(connectivity_attempt, max_wait)
 }
 
 pub(crate) fn connectivity_recovery_window() -> Duration {
@@ -424,6 +445,7 @@ pub(crate) fn connectivity_recovery_window() -> Duration {
 pub(crate) struct RetryPolicyConfig {
     pub(crate) capacity_budget: Duration,
     pub(crate) connectivity_window: Duration,
+    pub(crate) outage_budget: Duration,
 }
 
 impl Default for RetryPolicyConfig {
@@ -431,6 +453,7 @@ impl Default for RetryPolicyConfig {
         Self {
             capacity_budget: CAPACITY_BUDGET,
             connectivity_window: connectivity_recovery_window(),
+            outage_budget: OUTAGE_BUDGET,
         }
     }
 }
@@ -444,10 +467,56 @@ fn publish_retry_notice(session_id: Option<&str>, notice: String) {
     rayucode_base::bus::Bus::global().publish(rayucode_base::bus::BusEvent::UiActivity(activity));
 }
 
+/// How much of its outage budget one request has used up.
+#[derive(Default)]
+struct OutageWait {
+    spent: Duration,
+    retries: u32,
+}
+
+impl OutageWait {
+    /// Sleeps until the next try is due, or returns `false` at once when that
+    /// sleep would end after `budget`. `tried_for` is how long the try that
+    /// ended in `error` took. The first one is free: the budget starts when it
+    /// fails.
+    async fn next_try(
+        &mut self,
+        error: &anyhow::Error,
+        tried_for: Duration,
+        budget: Duration,
+        session_id: Option<&str>,
+    ) -> bool {
+        if self.retries > 0 {
+            self.spent += tried_for;
+        }
+        let wait = growing_backoff(self.retries, OUTAGE_MAX_WAIT);
+        if self.spent + wait > budget {
+            return false;
+        }
+        self.spent += wait;
+        self.retries += 1;
+        let wait_secs = wait.as_secs().max(1);
+        publish_retry_notice(
+            session_id,
+            format!("Service interrupted — retrying in {wait_secs}s..."),
+        );
+        rayucode_base::logging::warn(&format!(
+            "Rayu gateway outage (retry #{}, {:.1}s of {}s used); retrying in {:.2}s on fresh connection: {}",
+            self.retries,
+            self.spent.as_secs_f64(),
+            budget.as_secs(),
+            wait.as_secs_f64(),
+            error.to_string().lines().next().unwrap_or("")
+        ));
+        tokio::time::sleep(wait).await;
+        true
+    }
+}
+
 /// Opens the first attempt, replaying transient send failures, recovering
 /// through temporary connectivity drops across the configured recovery window,
-/// and waiting out gateway capacity answers (bounded independently by
-/// [`CAPACITY_BUDGET`]).
+/// and waiting out gateway capacity answers and gateway outages (each bounded
+/// independently, by [`CAPACITY_BUDGET`] and [`OUTAGE_BUDGET`]).
 pub(crate) async fn open_with_retry(
     open: &OpenFn,
     session_id: Option<&str>,
@@ -467,12 +536,14 @@ pub(crate) async fn open_with_retry_config(
     let mut capacity_spent = Duration::ZERO;
     let mut connectivity_started: Option<std::time::Instant> = None;
     let mut connectivity_attempts = 0u32;
+    let mut outage = OutageWait::default();
     loop {
         let mode = if attempt > 1 || used_fresh_retry {
             transport_mode_for_retry(attempt.max(2), saw_http2_error)
         } else {
             RetryTransportMode::Pooled
         };
+        let tried_at = tokio::time::Instant::now();
         match open(mode).await {
             Ok(stream) => {
                 if retried {
@@ -530,6 +601,17 @@ pub(crate) async fn open_with_retry_config(
                 tokio::time::sleep(wait).await;
                 used_fresh_retry = true;
             }
+            Err(error) if is_gateway_outage(&error) => {
+                let tried_for = tried_at.elapsed();
+                if !outage
+                    .next_try(&error, tried_for, config.outage_budget, session_id)
+                    .await
+                {
+                    return Err(error);
+                }
+                retried = true;
+                used_fresh_retry = true;
+            }
             Err(error) if attempt < MAX_ATTEMPTS && is_retryable_error(&error) => {
                 let error_text = format!("{error:#}");
                 saw_http2_error |= is_http2_transport_error(&error_text);
@@ -582,6 +664,10 @@ struct State {
     done: bool,
     /// Time spent waiting out gateway capacity during replays.
     capacity_spent: Duration,
+    /// Time spent waiting out a gateway outage during replays.
+    outage: OutageWait,
+    /// Session that is told about such a wait.
+    session_id: Option<String>,
     /// Events to yield before polling `inner` again (rollback/phase notices).
     queued: std::collections::VecDeque<Result<StreamEvent>>,
 }
@@ -610,6 +696,7 @@ impl State {
             skip_backoff = false;
             self.attempt += 1;
             let mode = transport_mode_for_retry(self.attempt, self.saw_http2_error);
+            let tried_at = tokio::time::Instant::now();
             match (self.open)(mode).await {
                 Ok(stream) => {
                     self.inner = stream;
@@ -629,6 +716,22 @@ impl State {
                     self.saw_output = false;
                     self.queued.push_back(Ok(event));
                     return None;
+                }
+                // The replay landed on an outage and the consumer holds no
+                // output: wait it out (its own budget) without spending a
+                // transport attempt.
+                Err(error) if !self.saw_output && is_gateway_outage(&error) => {
+                    let tried_for = tried_at.elapsed();
+                    let session_id = self.session_id.as_deref();
+                    if !self
+                        .outage
+                        .next_try(&error, tried_for, OUTAGE_BUDGET, session_id)
+                        .await
+                    {
+                        return Some(error);
+                    }
+                    self.attempt -= 1;
+                    skip_backoff = true;
                 }
                 // Keep `saw_output`: the consumer still holds the partial
                 // output from the earlier attempt.
@@ -670,6 +773,7 @@ pub(crate) fn transport_retry_stream(
     inner: EventStream,
     open: OpenFn,
     attempt: u32,
+    session_id: Option<String>,
 ) -> EventStream {
     let state = State {
         inner,
@@ -680,6 +784,8 @@ pub(crate) fn transport_retry_stream(
         ended: false,
         done: false,
         capacity_spent: Duration::ZERO,
+        outage: OutageWait::default(),
+        session_id,
         queued: Default::default(),
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {

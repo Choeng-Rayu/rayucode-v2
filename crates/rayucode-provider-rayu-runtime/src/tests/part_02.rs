@@ -629,7 +629,7 @@ async fn open_with_retry_tracks_capacity_budget_independently_of_transport_time(
         None,
         retry::RetryPolicyConfig {
             capacity_budget: Duration::from_millis(1_100),
-            connectivity_window: Duration::from_secs(5),
+            ..Default::default()
         },
     )
     .await
@@ -664,16 +664,9 @@ async fn http2_error_triggers_fresh_http1_transport_mode_on_retry() {
         })
     });
 
-    let (stream, attempt) = retry::open_with_retry_config(
-        &open,
-        None,
-        retry::RetryPolicyConfig {
-            capacity_budget: Duration::from_secs(10),
-            connectivity_window: Duration::from_secs(5),
-        },
-    )
-    .await
-    .expect("HTTP/2 protocol error must recover on fresh HTTP/1.1 connection");
+    let (stream, attempt) = retry::open_with_retry(&open, None)
+        .await
+        .expect("HTTP/2 protocol error must recover on fresh HTTP/1.1 connection");
     let _events: Vec<_> = stream.collect().await;
     assert_eq!(attempt, 2);
     assert_eq!(
@@ -713,8 +706,8 @@ async fn connectivity_interruption_retries_across_recovery_window_and_bounds_on_
         &open,
         None,
         retry::RetryPolicyConfig {
-            capacity_budget: Duration::from_secs(10),
             connectivity_window: Duration::from_millis(1_500),
+            ..Default::default()
         },
     )
     .await
@@ -747,8 +740,8 @@ async fn connectivity_interruption_retries_across_recovery_window_and_bounds_on_
         &failing,
         None,
         retry::RetryPolicyConfig {
-            capacity_budget: Duration::from_secs(10),
             connectivity_window: Duration::from_millis(350),
+            ..Default::default()
         },
     )
     .await
