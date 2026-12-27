@@ -93,7 +93,7 @@ A blocked command must not silently execute against the laptop.
 | `/fix` | Runtime | Recover the attached daemon session using host conversation state. |
 | `/voice`, `/dictate`, `/dictation` | Client input | Capture the displaying client microphone using its configured transcription service/command, then submit text through the remote input path. Requires client microphone setup. |
 | `/memory` | Wire | Session feature toggle goes to the daemon. |
-| `/activity`, `/bg`, `/swarm` | Wire + UI | Open the full-screen Project Activity Dashboard (`All`, `Bg Tasks`, or `My Swarm` tab) backed by lightweight daemon activity and live-peek requests, with no laptop storage lookup (`Alt+O` local terminal pop-out stays disabled in SSH mode). `/swarm on`, `/swarm off`, and `/swarm status` preserve daemon feature toggles. |
+| `/board`, `/activity`, `/bg`, `/swarm` | Wire + UI | Open the swarm board, or the full-screen Project Activity Dashboard (`All`, `Tasks`, or `My swarm` tab), backed by lightweight daemon activity and live-peek requests, with no laptop storage lookup (`Alt+O` local terminal pop-out stays disabled in SSH mode). `/swarm on`, `/swarm off`, and `/swarm status` preserve daemon feature toggles. |
 | `/test` | Prompt | Verification instruction is staged for the remote tick loop, not a laptop test process. |
 | `/initiatives`, `/goals` | Runtime | Explicit retired-feature notice, preserving old records. Does not resurrect obsolete tracking. |
 | `/init` | Runtime | Generate, inspect (`--status`), preview (`--dry-run`), or deep-scan (`--deep`) `RAYU.md` on the attached host daemon's active working directory, never writing to the laptop. |

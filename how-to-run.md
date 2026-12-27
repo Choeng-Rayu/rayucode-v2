@@ -56,8 +56,8 @@ export RAYU_API_KEY=rayu_sk_live_...
 ### Essential TUI Controls & Slash Commands
 
 - **Modes (`Shift+Tab`):** Cycles `FullManage -> Plan -> Default -> AcceptEdits -> Orchestrator -> FullManage`.
-- **Multi-agent & Swarm:** `/swarm` was removed in favor of **`Orchestrator` mode (`Shift+Tab`)**, **`/activity` (`Alt+N`)**, `/bg`, `/agents`, `/swarm-prompt`, and the model's `swarm` tool.
-- **Core Slash Commands:** `/plan`, `/improve`, `/refactor`, `/overnight`, `/changes` (`Alt+R`), `/keep`, `/undo`, `/redo`, `/model`, `/effort`, `/fast`, `/skills`, `/workspace`, `/resume`, `/back` (`Alt+B`), `/activity` (`Alt+N`).
+- **Multi-agent & Swarm:** `/swarm` was removed in favor of **`Orchestrator` mode (`Shift+Tab`)**, **`/board` (`Alt+N`)**, `/activity`, `/bg`, `/agents`, `/swarm-prompt`, and the model's `swarm` tool.
+- **Core Slash Commands:** `/plan`, `/improve`, `/refactor`, `/overnight`, `/changes` (`Alt+R`), `/keep`, `/undo`, `/redo`, `/model`, `/effort`, `/fast`, `/skills`, `/workspace`, `/resume`, `/back` (`Alt+B`), `/board` (`Alt+N`), `/activity`.
 
 ---
 

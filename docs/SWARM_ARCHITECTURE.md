@@ -266,8 +266,44 @@ flowchart LR
 
 ## UI (TUI)
 
-Two real-time widgets accompany the swarm system: a swarm info widget and a plan
-info widget. Both update continuously from event streams.
+The swarm board is the place to follow a team of agents. Two real-time widgets
+accompany it: a swarm info widget and a plan info widget. All of them update
+continuously from event streams.
+
+### Swarm board
+
+`Alt+N` or `/board` opens it while agents work for the chat, or have worked. The
+line under the chat sums it up: `4 agents: 3 working, 1 needs you · Alt+N board`.
+Agents are named after their task. The animal name stands behind it.
+
+- **Board** (`1`): first what waits for the user, answered there with one key:
+  permission questions (`y` allow once, `a` allow for this session, `n` deny),
+  proposed plans (`y` accept, `n` reject) and agents that failed or are stuck
+  (`r` try again, `x` end). Below are the posts: what agents write to each other,
+  their tasks and their reports. The chosen post is shown in full with its
+  Markdown. `/` filters by text or agent, `f` follows the newest post.
+- **Agents** (`2`): one row for each agent with what it does right now, its tasks
+  and, for the chosen one, its live view. `Enter` enlarges it, `o` opens the chat,
+  `Alt+O` opens it in a new window, `m` writes to the agent.
+- **Graph** (`3`): who started whom and who waits for whom, as boxes when they fit
+  and as a tree when they do not. Planned tasks without an agent are in it too. The
+  chosen agent is shown at work below it when there is room.
+
+The tabs `4` to `8` are the lists of everything else in the project.
+
+A window can go to the chat of an agent and come back. The main agent stays open and
+keeps its team as long as agents work or a window shows one of them, and is closed
+like any other chat after that. While no window shows the main agent, nobody can
+answer permission questions of its agents: the server denies them, as before. The
+board asks first if questions are open.
+
+Posts are kept by the server, in memory, for each swarm: the newest 300, at most
+8 KiB of each text and 128 KiB in one event. The same text that one agent sends to
+several others within two minutes is one post. Clients that subscribed to
+`project_activity` receive all posts once and then only new ones, in the optional
+field `posts` of the snapshot. Open plans are in `plan_proposals`, and
+`permission_request` names the asking agent in `origin_session_id`. Older clients
+ignore these fields. A restart of the server clears the posts.
 
 ### Swarm info widget
 
