@@ -175,6 +175,9 @@ fn click(app: &mut App, area: Rect) {
 
 /// The whole screen, as the user sees it.
 fn screen_of(app: &App, width: u16, height: u16) -> Vec<String> {
+    // Tests that draw share one state, so they draw one after the other.
+    let _lock = crate::tui::ui::render_state_test_lock();
+    crate::tui::ui::clear_test_render_state_for_tests();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| crate::tui::ui::draw(frame, app))
