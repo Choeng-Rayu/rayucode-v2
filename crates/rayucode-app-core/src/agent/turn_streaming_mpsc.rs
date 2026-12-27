@@ -941,10 +941,10 @@ impl Agent {
                     } => {
                         saw_message_end = true;
                         if inline_output_tap {
-                            // Fold the finished text into the rolling tail so
-                            // it survives the next turn/continuation.
+                            // Kept for the next turn, and sent whole: a tool may wait long for a yes.
                             self.inline_tail.set_live(&text_content);
                             self.inline_tail.commit_live();
+                            self.publish_inline_tail();
                         }
                         // Close any still-open reasoning region (e.g. a reasoning-only
                         // step) so the client flushes its live partial line.

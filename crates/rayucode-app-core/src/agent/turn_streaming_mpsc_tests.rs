@@ -222,3 +222,59 @@ async fn streaming_turn_loop_counts_tool_calls_once_for_todo_nudge() {
         Agent::TOOL_CALLS_BEFORE_TODO_NUDGE
     );
 }
+
+/// An AI that sends one short text in pieces, faster than the tail of an agent is sent.
+struct FastTalker;
+
+#[async_trait::async_trait]
+impl crate::provider::Provider for FastTalker {
+    async fn complete(
+        &self,
+        _messages: &[crate::message::Message],
+        _tools: &[crate::message::ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> anyhow::Result<crate::provider::EventStream> {
+        use crate::message::StreamEvent;
+        let pieces = ["I look at th", "e project f", "irst."]
+            .map(|text| Ok(StreamEvent::TextDelta(text.to_string())));
+        let end = Ok(StreamEvent::MessageEnd {
+            stop_reason: Some("end_turn".to_string()),
+        });
+        Ok(Box::pin(futures::stream::iter(
+            pieces.into_iter().chain([end]),
+        )))
+    }
+
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn fork(&self) -> Arc<dyn crate::provider::Provider> {
+        Arc::new(Self)
+    }
+}
+
+/// The board shows the last words of an agent, for minutes if it waits for a permission.
+#[tokio::test]
+async fn the_last_words_of_an_agent_are_sent_whole() {
+    let _home = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+    let provider: Arc<dyn crate::provider::Provider> = Arc::new(FastTalker);
+    let mut agent = Agent::new(provider.clone(), Registry::new(provider).await);
+    agent.set_inline_output_tap(true);
+    let mut events = crate::bus::Bus::global().subscribe();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    agent
+        .run_once_streaming_mpsc("Start", Vec::new(), None, tx)
+        .await
+        .unwrap();
+    let mut words = None;
+    while let Ok(event) = events.try_recv() {
+        if let crate::bus::BusEvent::SwarmOutputTail(tail) = event
+            && tail.session_id == agent.session_id()
+        {
+            words = Some(tail.tail);
+        }
+    }
+    assert_eq!(words.as_deref(), Some("I look at the project first."));
+}
