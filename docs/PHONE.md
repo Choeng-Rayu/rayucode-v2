@@ -23,6 +23,12 @@ The computer's side is the crate `rayucode-phone`. It runs in the shared daemon.
 | `f` | `full_manage` | Everything without asking |
 | `n` | | Nothing. It is not let in |
 
+**Let in only phones of people who may use this computer.** A phone that answers the
+questions of the AI can say yes to every command, also to one that gives it more
+rights. With `plan` it cannot change anything, but the AI still reads for it what it
+reads for everybody. `plan` is not among the answers here: `rayu phone may <key> plan`
+sets it.
+
 In the same window `p` lists the phones. There they can be changed or removed, and
 `o` switches all of it off and on. `rayu phone status`, and every other request in
 the table below, prints the answer instead of opening the window. `rayu phone
