@@ -203,6 +203,7 @@ pub(super) async fn execute_for_product(
             ));
         }
         RuntimeCommand::RefreshModelList
+        | RuntimeCommand::Prepare
         | RuntimeCommand::Continue
         | RuntimeCommand::ResumeAll
         | RuntimeCommand::ServerReload => {
@@ -2416,6 +2417,12 @@ pub(super) async fn execute_global_for(
                 "already_latest_binary": !has_newer,
             });
             Ok((data, message.into()))
+        }
+        RuntimeCommand::Prepare => {
+            let provider = provider_template.fork();
+            provider.set_client_product(client_product);
+            provider.prewarm(&[], "").await;
+            Ok((json!({}), String::new()))
         }
         RuntimeCommand::RefreshModelList => {
             if !args.is_empty() {

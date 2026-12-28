@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 26;
+export const API_VERSION_MINOR = 27;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -177,6 +177,7 @@ export const KNOWN_RUNTIME_COMMANDS = [
   "init",
   "autocompact",
   "phone",
+  "prepare",
 ] as const;
 
 export type RuntimeCommand =
@@ -219,7 +220,9 @@ export type RuntimeCommand =
   | "ambient"
   | "init"
   | "autocompact"
-  | "phone";
+  | "phone"
+  /** Since v1.27. The user has begun to write: get the connection to the AI ready. */
+  | "prepare";
 
 /** The parts of a context, in the order in which they are shown. */
 export type ContextPartId =

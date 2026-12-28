@@ -97,7 +97,7 @@ pub const API_VERSION_MAJOR: u32 = 1;
 ///   `RuntimeCommand::Autocompact` and optional `ApiRequest::Compact.instructions`.
 /// - 26: `phone_v1` capability; additive `RuntimeCommand::Phone`, answered with
 ///   a [`PhoneStatus`].
-pub const API_VERSION_MINOR: u32 = 26;
+pub const API_VERSION_MINOR: u32 = 27;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

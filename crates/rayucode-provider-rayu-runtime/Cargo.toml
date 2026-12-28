@@ -27,5 +27,5 @@ uuid = { version = "1", features = ["v4"] }
 dirs = "5"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util", "net", "io-util"] }
 tempfile = "3"

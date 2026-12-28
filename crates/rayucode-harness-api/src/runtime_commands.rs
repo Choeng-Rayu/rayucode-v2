@@ -45,6 +45,8 @@ pub enum RuntimeCommand {
     Init,
     Autocompact,
     Phone,
+    /// The user has begun to write: get the connection to the AI ready. Needs no answer.
+    Prepare,
 }
 
 impl RuntimeCommand {
@@ -89,6 +91,7 @@ impl RuntimeCommand {
         Self::Init,
         Self::Autocompact,
         Self::Phone,
+        Self::Prepare,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -133,6 +136,7 @@ impl RuntimeCommand {
             Self::Init => "init",
             Self::Autocompact => "autocompact",
             Self::Phone => "phone",
+            Self::Prepare => "prepare",
         }
     }
 
@@ -152,6 +156,7 @@ impl RuntimeCommand {
                 | Self::Initiatives
                 | Self::ProviderTestCoverage
                 | Self::RefreshModelList
+                | Self::Prepare
                 | Self::ResumeAll
                 | Self::ServerReload
                 | Self::Auth

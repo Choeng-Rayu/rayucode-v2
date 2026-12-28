@@ -1945,6 +1945,15 @@ impl Provider for MultiProvider {
         ))
     }
     async fn prewarm(&self, tools: &[ToolDefinition], system_static: &str) {
+        // The same choice as `complete_on_provider`: everything goes through Rayu unless
+        // other providers are allowed.
+        if !crate::rayu::other_providers_enabled() {
+            if let Some(rayu) = ProviderRegistry::new(self).compatible_profile(RAYU_PROFILE_ID) {
+                self.bind_provider_session(rayu.as_ref());
+                rayu.prewarm(tools, system_static).await;
+            }
+            return;
+        }
         let provider = match self.active_provider() {
             ActiveProvider::Claude => self.anthropic_provider(),
             ActiveProvider::OpenAI => self.openai_provider(),
