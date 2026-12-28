@@ -559,6 +559,7 @@ impl RayuProvider {
     }
 }
 
+mod prewarm;
 mod thinking;
 use thinking::{
     build_thinking_and_effort, format_rayu_route_details, normalize_rayu_effort,
@@ -595,7 +596,8 @@ pub(crate) fn http_client() -> reqwest::Client {
                 .http2_keep_alive_interval(Some(Duration::from_secs(30)))
                 .http2_keep_alive_timeout(Duration::from_secs(30))
                 .http2_keep_alive_while_idle(true)
-                .pool_idle_timeout(Duration::from_secs(90))
+                // Long enough to read an answer and to write the next message.
+                .pool_idle_timeout(Duration::from_secs(300))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -781,6 +783,12 @@ impl Provider for RayuProvider {
     fn set_session_id(&self, session_id: &str) {
         let trimmed = session_id.trim();
         *self.lock_session_id() = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+
+    /// Opens the connection to the gateway, and renews an old sign-in, while the user still
+    /// types. The first message would wait for both otherwise.
+    async fn prewarm(&self, _tools: &[ToolDefinition], _system_static: &str) {
+        prewarm::start(self.resolved_client_product());
     }
 
     fn set_client_product(&self, product: Product) {
