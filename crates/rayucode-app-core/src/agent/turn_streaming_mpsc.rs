@@ -245,6 +245,9 @@ impl Agent {
             drop(cache_signature_messages);
             drop(ephemeral_signature_messages);
             let mut keepalive = stream_keepalive_ticker();
+            // Say what the turn waits for. Clients show "Thinking..." when they hear
+            // nothing, also while the provider cannot even be reached.
+            send_connection_phase(&event_tx, crate::message::ConnectionPhase::Connecting);
             let mut stream = {
                 provider.set_session_id(&self.session.id);
                 let mut complete_future = std::pin::pin!(provider.complete_split(
@@ -299,6 +302,11 @@ impl Agent {
                 }
             };
 
+            send_connection_phase(
+                &event_tx,
+                crate::message::ConnectionPhase::WaitingForResponse,
+            );
+
             // `complete_split` has consumed the request and returned an owned
             // response stream. Keeping these full transcript snapshots alive
             // while tokens arrive needlessly multiplies active-session memory.
@@ -323,6 +331,9 @@ impl Agent {
                 vec![("mode", "mpsc".to_string())],
             );
 
+            // Until the model sends something, the turn waits. A keepalive of the gateway
+            // is not output.
+            let mut waiting_for_output = true;
             let mut text_content = String::new();
             // Inline swarm worker output tap: publish a throttled tail of the
             // in-progress assistant text to the bus so a coordinator can render
@@ -484,6 +495,25 @@ impl Agent {
                     | StreamEvent::ToolUseEndFor { id } => Some(id.clone()),
                     _ => current_tool.clone(),
                 };
+                if waiting_for_output
+                    && matches!(
+                        event,
+                        StreamEvent::TextDelta(_)
+                            | StreamEvent::ThinkingStart
+                            | StreamEvent::ThinkingDelta(_)
+                            | StreamEvent::ToolUseStart { .. }
+                            | StreamEvent::OpenAIReasoning { .. }
+                            | StreamEvent::GeneratedImage { .. }
+                    )
+                {
+                    waiting_for_output = false;
+                    if !matches!(event, StreamEvent::ThinkingStart) {
+                        send_connection_phase(
+                            &event_tx,
+                            crate::message::ConnectionPhase::Streaming,
+                        );
+                    }
+                }
                 match event {
                     StreamEvent::ThinkingStart => {
                         // Reasoning tokens are counted in provider output usage even when
@@ -871,9 +901,13 @@ impl Agent {
                         let _ = event_tx.send(ServerEvent::ConnectionType { connection });
                     }
                     StreamEvent::ConnectionPhase { phase } => {
-                        let _ = event_tx.send(ServerEvent::ConnectionPhase {
-                            phase: phase.to_string(),
-                        });
+                        let phase = match phase {
+                            crate::message::ConnectionPhase::Streaming if waiting_for_output => {
+                                crate::message::ConnectionPhase::WaitingForResponse
+                            }
+                            phase => phase,
+                        };
+                        send_connection_phase(&event_tx, phase);
                     }
                     StreamEvent::StatusDetail { detail } => {
                         self.last_status_detail = Some(detail.clone());
@@ -883,6 +917,7 @@ impl Agent {
                         let _ = event_tx.send(ServerEvent::ServiceTierReported { requested, tier });
                     }
                     StreamEvent::RetryRollback { attempt, max } => {
+                        waiting_for_output = true;
                         // A transient transport fault hit mid-stream after partial
                         // output was already emitted; the provider is replaying the
                         // request from the top. Discard everything accumulated for

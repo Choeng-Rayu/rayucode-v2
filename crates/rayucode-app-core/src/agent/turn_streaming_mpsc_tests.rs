@@ -278,3 +278,72 @@ async fn the_last_words_of_an_agent_are_sent_whole() {
     }
     assert_eq!(words.as_deref(), Some("I look at the project first."));
 }
+
+/// An AI behind a gateway that only sends keepalives before the first words.
+struct SlowStarter;
+
+#[async_trait::async_trait]
+impl crate::provider::Provider for SlowStarter {
+    async fn complete(
+        &self,
+        _messages: &[crate::message::Message],
+        _tools: &[crate::message::ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> anyhow::Result<crate::provider::EventStream> {
+        use crate::message::{ConnectionPhase, StreamEvent};
+        let keepalive = || {
+            Ok(StreamEvent::ConnectionPhase {
+                phase: ConnectionPhase::Streaming,
+            })
+        };
+        Ok(Box::pin(futures::stream::iter([
+            keepalive(),
+            Ok(StreamEvent::TextDelta("Hi".to_string())),
+            keepalive(),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: Some("end_turn".to_string()),
+            }),
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn fork(&self) -> Arc<dyn crate::provider::Provider> {
+        Arc::new(Self)
+    }
+}
+
+/// Clients show "Thinking..." when they hear nothing, so the turn says what it waits for.
+#[tokio::test]
+async fn a_turn_says_what_it_waits_for_until_the_first_words() {
+    let _home = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+    let provider: Arc<dyn crate::provider::Provider> = Arc::new(SlowStarter);
+    let mut agent = Agent::new(provider.clone(), Registry::new(provider).await);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    agent
+        .run_once_streaming_mpsc("hi", Vec::new(), None, tx)
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            crate::protocol::ServerEvent::ConnectionPhase { phase } => seen.push(phase),
+            crate::protocol::ServerEvent::TextDelta { text } => seen.push(format!("text: {text}")),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "connecting",
+            "waiting for response",
+            "waiting for response", // a keepalive is not an answer
+            "streaming",
+            "text: Hi",
+            "streaming",
+        ]
+    );
+}

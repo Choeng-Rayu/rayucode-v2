@@ -19,6 +19,15 @@ pub(super) fn stream_keepalive_ticker() -> time::Interval {
     ticker
 }
 
+pub(super) fn send_connection_phase(
+    event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    phase: crate::message::ConnectionPhase,
+) {
+    let _ = event_tx.send(ServerEvent::ConnectionPhase {
+        phase: phase.to_string(),
+    });
+}
+
 pub(super) fn send_stream_keepalive_mpsc(event_tx: &mpsc::UnboundedSender<ServerEvent>) {
     let _ = event_tx.send(ServerEvent::Pong {
         id: STREAM_KEEPALIVE_PONG_ID,

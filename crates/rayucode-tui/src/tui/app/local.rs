@@ -385,7 +385,10 @@ pub(super) fn handle_ui_activity(app: &mut App, activity: UiActivity) -> bool {
 
     match activity.kind {
         UiActivityKind::Background => {
-            if !app.upsert_running_background_task_started(&activity.message) {
+            // A status without a message (a connection retry) is only the notice below.
+            if !activity.message.trim().is_empty()
+                && !app.upsert_running_background_task_started(&activity.message)
+            {
                 app.push_display_message(DisplayMessage::background_task(activity.message.clone()))
             }
         }
