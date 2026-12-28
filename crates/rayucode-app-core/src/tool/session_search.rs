@@ -6,7 +6,7 @@
 //! - snapshot + journal persistence is searched so recent messages are visible
 //! - results are grouped by session by default to avoid duplicate floods
 
-use super::session_search_index::{self, IndexFileSpec};
+use super::session_search_index::{self, IndexFileSpec, IndexText};
 use super::{Tool, ToolContext, ToolOutput};
 use crate::message::ContentBlock;
 use crate::session::{Session, StoredMessage, session_journal_path_from_snapshot};
@@ -29,7 +29,7 @@ use rayucode_session_types::{
     session_search_field_filter_matches as field_filter_matches,
     session_search_format_datetime as format_datetime,
     session_search_path_matches_query as path_matches_query,
-    session_search_raw_matches_query as raw_matches_query,
+    session_search_reader_matches_query as reader_matches_query,
     session_search_truncate_title_text as truncate_title_text,
     session_search_working_dir_matches as working_dir_matches,
 };
@@ -43,8 +43,14 @@ use std::time::SystemTime;
 /// Max session snapshots/journals to deserialize after raw pre-filtering.
 const MAX_DESERIALIZE: usize = 500;
 
-/// Number of parallel threads for file scanning/loading.
-const SCAN_THREADS: usize = 8;
+/// Threads for reading files while an agent waits for the result. At most half of the
+/// cores, so that the computer stays usable.
+fn scan_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 8))
+}
+
+/// How long the engine leaves the computer alone after its start before it reads chats.
+const WARMUP_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
@@ -99,8 +105,13 @@ impl Default for SessionSearchTool {
 /// Warm the recent-session search indexes in the background so the first
 /// interactive `session_search` call does not pay the cold indexing cost.
 /// Covers the rayu store plus the external stores (claude/codex/pi/cursor).
+///
+/// This runs after each start and each update of the engine, and nobody waits for it.
+/// So it uses one thread, which everything else on the computer goes before.
 pub fn spawn_recent_index_warmup() {
-    tokio::task::spawn_blocking(|| {
+    let warm_up = || {
+        std::thread::sleep(WARMUP_DELAY);
+        crate::platform::let_others_go_first();
         let start = std::time::Instant::now();
         remove_legacy_index();
         let empty_query = QueryProfile::new("__rayu_index_warmup__");
@@ -111,7 +122,7 @@ pub fn spawn_recent_index_warmup() {
             if collection.files.is_empty() {
                 return Ok(0);
             }
-            let _ = rayu_index_candidates(&collection.files, &empty_query)?;
+            let _ = rayu_index_candidates(&collection.files, &empty_query, 1)?;
             Ok(collection.files.len())
         })()
         .unwrap_or_else(|err| {
@@ -133,7 +144,7 @@ pub fn spawn_recent_index_warmup() {
             }
             let paths = collect_recent_files_recursive(&root, "jsonl", DEFAULT_MAX_SCAN_SESSIONS);
             external_count += paths.len();
-            let _ = external_index_candidate_paths(source, &paths, &empty_query);
+            let _ = external_index_candidate_paths(source, &paths, &empty_query, 1);
         }
         if let Ok(sessions) =
             crate::import::list_claude_code_sessions_lazy(DEFAULT_MAX_SCAN_SESSIONS)
@@ -148,20 +159,26 @@ pub fn spawn_recent_index_warmup() {
                 .collect();
             external_count += claude.len();
             if !claude.is_empty() {
-                drop(claude_index_candidates("claude", &claude, &empty_query));
+                drop(claude_index_candidates("claude", &claude, &empty_query, 1));
             }
         }
         let rayu_cli = discover_rayu_cli_sessions(DEFAULT_MAX_SCAN_SESSIONS);
         external_count += rayu_cli.len();
         if !rayu_cli.is_empty() {
-            drop(claude_index_candidates("rayu-cli", &rayu_cli, &empty_query));
+            drop(claude_index_candidates("rayu-cli", &rayu_cli, &empty_query, 1));
         }
 
         crate::logging::info(&format!(
             "Session search index warmup completed for {rayu_count} rayu + {external_count} external session(s) in {}ms",
             start.elapsed().as_millis()
         ));
-    });
+    };
+    if let Err(err) = std::thread::Builder::new()
+        .name("rayu-search-index".into())
+        .spawn(warm_up)
+    {
+        crate::logging::warn(&format!("session search index warmup not started: {err}"));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -612,7 +629,7 @@ fn search_sessions_blocking(
                 let indexed_candidates = if options.exhaustive {
                     None
                 } else {
-                    match rayu_index_candidates(&files, query) {
+                    match rayu_index_candidates(&files, query, scan_threads()) {
                         Ok(candidates) => Some(candidates),
                         Err(err) => {
                             crate::logging::warn(&format!(
@@ -790,6 +807,7 @@ fn remove_legacy_index() {
 fn rayu_index_candidates(
     files: &[SessionFileCandidate],
     query: &QueryProfile,
+    threads: usize,
 ) -> Result<Vec<SessionFileCandidate>> {
     let index_path = index_dir()?.join("session_search_rayu_index_v2.bin");
     let specs: Vec<IndexFileSpec> = files
@@ -808,16 +826,15 @@ fn rayu_index_candidates(
         })
         .collect();
 
-    let index = session_search_index::build_or_update(&index_path, &specs, &|slot| {
+    let index = session_search_index::build_or_update(&index_path, &specs, threads, &|slot| {
         let file = &files[slot];
-        let mut read_errors = 0;
-        read_candidate_raw(file, &mut read_errors).map(|raw| {
-            let mut text = String::with_capacity(file.session_id_hint.len() + 1 + raw.len());
-            text.push_str(&file.session_id_hint);
-            text.push(' ');
-            text.push_str(&String::from_utf8_lossy(&raw));
-            text
-        })
+        let journal = file.journal_path.exists().then(|| file.journal_path.clone());
+        IndexText {
+            about: file.session_id_hint.clone(),
+            files: std::iter::once(file.snapshot_path.clone())
+                .chain(journal)
+                .collect(),
+        }
     })?;
 
     Ok(index
@@ -841,7 +858,7 @@ fn run_parallel_chunks<T: Sync, R: Send + Default>(
     if items.is_empty() {
         return Vec::new();
     }
-    let chunk_size = items.len().div_ceil(SCAN_THREADS.min(items.len()));
+    let chunk_size = items.len().div_ceil(scan_threads());
     std::thread::scope(|scope| {
         let handles: Vec<_> = items
             .chunks(chunk_size)
@@ -872,40 +889,27 @@ fn filter_candidates_parallel(
                 outcome.candidates.push(candidate.clone());
                 continue;
             }
-            let Some(raw) = read_candidate_raw(candidate, &mut outcome.read_errors) else {
-                continue;
-            };
-            if raw_matches_query(&raw, query) {
-                outcome.candidates.push(candidate.clone());
+            match candidate_matches_query(candidate, query) {
+                Ok(true) => outcome.candidates.push(candidate.clone()),
+                Ok(false) => {}
+                Err(_) => outcome.read_errors += 1,
             }
         }
         outcome
     })
 }
 
-fn read_candidate_raw(
+fn candidate_matches_query(
     candidate: &SessionFileCandidate,
-    read_errors: &mut usize,
-) -> Option<Vec<u8>> {
-    let mut raw = match std::fs::read(&candidate.snapshot_path) {
-        Ok(data) => data,
-        Err(_) => {
-            *read_errors += 1;
-            return None;
-        }
-    };
-
-    if candidate.journal_path.exists() {
-        match std::fs::read(&candidate.journal_path) {
-            Ok(journal) => {
-                raw.push(b'\n');
-                raw.extend_from_slice(&journal);
-            }
-            Err(_) => *read_errors += 1,
-        }
+    query: &QueryProfile,
+) -> std::io::Result<bool> {
+    use std::{fs::File, io::Read};
+    let snapshot = File::open(&candidate.snapshot_path)?;
+    match File::open(&candidate.journal_path) {
+        Ok(journal) => reader_matches_query(snapshot.chain(&b"\n"[..]).chain(journal), query),
+        // Most chats have no journal.
+        Err(_) => reader_matches_query(snapshot, query),
     }
-
-    Some(raw)
 }
 
 fn score_candidates_parallel(
@@ -1045,7 +1049,7 @@ fn collect_external_jsonl_source(
     }
     report.external_sources.push(source);
     let paths = collect_recent_files_recursive(&root, "jsonl", options.max_scan_sessions);
-    let mut candidates = external_index_candidate_paths(source, &paths, query);
+    let mut candidates = external_index_candidate_paths(source, &paths, query, scan_threads());
     // Like the rayu path, cap how many candidate files get fully parsed.
     // Candidates arrive most-recent-first; exhaustive mode skips the cap.
     if !options.exhaustive {
@@ -1070,6 +1074,7 @@ fn external_index_candidate_paths(
     source: &'static str,
     paths: &[PathBuf],
     query: &QueryProfile,
+    threads: usize,
 ) -> Vec<PathBuf> {
     let index = index_dir()
         .map(|dir| dir.join(format!("session_search_{source}_index_v2.bin")))
@@ -1085,16 +1090,11 @@ fn external_index_candidate_paths(
                     }
                 })
                 .collect();
-            session_search_index::build_or_update(&index_path, &specs, &|slot| {
-                let path = &paths[slot];
-                std::fs::read(path).ok().map(|raw| {
-                    let path_text = path.to_string_lossy();
-                    let mut text = String::with_capacity(path_text.len() + 1 + raw.len());
-                    text.push_str(&path_text);
-                    text.push(' ');
-                    text.push_str(&String::from_utf8_lossy(&raw));
-                    text
-                })
+            session_search_index::build_or_update(&index_path, &specs, threads, &|slot| {
+                IndexText {
+                    about: paths[slot].to_string_lossy().into_owned(),
+                    files: vec![paths[slot].clone()],
+                }
             })
         });
 
@@ -1161,7 +1161,7 @@ fn collect_claude_compatible_source(
         .into_iter()
         .take(options.max_scan_sessions)
         .collect();
-    let mut candidates = claude_index_candidates(source, &sessions, query);
+    let mut candidates = claude_index_candidates(source, &sessions, query, scan_threads());
     if !options.exhaustive {
         let budget = indexed_candidate_budget(options);
         if candidates.len() > budget {
@@ -1184,6 +1184,7 @@ fn claude_index_candidates(
     source: &'static str,
     sessions: &[rayucode_import_core::ClaudeCodeSessionInfo],
     query: &QueryProfile,
+    threads: usize,
 ) -> Vec<rayucode_import_core::ClaudeCodeSessionInfo> {
     let index = index_dir()
         .map(|dir| dir.join(format!("session_search_{source}_index_v2.bin")))
@@ -1200,26 +1201,19 @@ fn claude_index_candidates(
                     }
                 })
                 .collect();
-            session_search_index::build_or_update(&index_path, &specs, &|slot| {
+            session_search_index::build_or_update(&index_path, &specs, threads, &|slot| {
                 let session = &sessions[slot];
-                let raw = std::fs::read(&session.full_path).unwrap_or_default();
-                let mut text = String::with_capacity(raw.len() + 256);
-                text.push_str(&session.full_path);
-                text.push(' ');
-                text.push_str(&session.session_id);
-                text.push(' ');
-                text.push_str(&session.first_prompt);
-                if let Some(summary) = &session.summary {
-                    text.push(' ');
-                    text.push_str(summary);
+                IndexText {
+                    about: [
+                        session.full_path.as_str(),
+                        &session.session_id,
+                        &session.first_prompt,
+                        session.summary.as_deref().unwrap_or_default(),
+                        session.project_path.as_deref().unwrap_or_default(),
+                    ]
+                    .join(" "),
+                    files: vec![PathBuf::from(&session.full_path)],
                 }
-                if let Some(project) = &session.project_path {
-                    text.push(' ');
-                    text.push_str(project);
-                }
-                text.push(' ');
-                text.push_str(&String::from_utf8_lossy(&raw));
-                Some(text)
             })
         });
 
@@ -1301,8 +1295,8 @@ fn external_path_or_raw_matches_query(path: &Path, query: &QueryProfile) -> bool
     if path_matches_query(&path.to_string_lossy(), query) {
         return true;
     }
-    std::fs::read(path)
-        .map(|raw| raw_matches_query(&raw, query))
+    std::fs::File::open(path)
+        .and_then(|file| reader_matches_query(file, query))
         .unwrap_or(false)
 }
 

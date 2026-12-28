@@ -18,7 +18,8 @@
 //! of O(log n).
 
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -34,7 +35,8 @@ const MAGIC: &[u8; 4] = b"RSIX";
 /// Bloom filters. Version-1 files fail to load and are rebuilt from scratch,
 /// which is the standard refresh path for this index.
 const VERSION: u32 = 2;
-const INDEX_THREADS: usize = 8;
+/// One chat can have gigabytes, so its files are read in pieces of this size.
+const PIECE: usize = 256 * 1024;
 
 /// Bloom sizing: bits per distinct token. 8 bits/token with [`BLOOM_HASHES`]
 /// probes gives a ~2-3% per-term false-positive rate, which is negligible for
@@ -164,22 +166,57 @@ pub fn hash_token(token: &str) -> u32 {
     hash
 }
 
-/// Tokenize searchable text into sorted unique hashes. Returns `(hashes,
-/// overflowed)`.
-pub fn hash_tokens_for_text(text: &str) -> (Vec<u32>, bool) {
-    let tokens = rayucode_session_types::tokenize_session_search_query(&text.to_lowercase());
-    let mut hashes: Vec<u32> = tokens
-        .iter()
-        .filter(|token| token.len() <= MAX_INDEX_TOKEN_LEN)
-        .map(|token| hash_token(token))
-        .collect();
-    hashes.sort_unstable();
-    hashes.dedup();
-    let overflow = hashes.len() > MAX_TOKENS_PER_FILE;
-    if overflow {
-        hashes.truncate(MAX_TOKENS_PER_FILE);
+/// What an entry is found by: a few words about it, and the files with its text.
+#[derive(Debug, Default)]
+pub struct IndexText {
+    pub about: String,
+    pub files: Vec<PathBuf>,
+}
+
+fn hash_words(text: &str, hashes: &mut HashSet<u32>) {
+    rayucode_session_types::for_each_session_search_word(text, |word| {
+        if word.len() <= MAX_INDEX_TOKEN_LEN {
+            hashes.insert(hash_token(word));
+        }
+    });
+}
+
+/// Reads to the end, or until there are more words than the index keeps for an entry.
+fn hash_words_of(mut file: impl Read, hashes: &mut HashSet<u32>) -> std::io::Result<()> {
+    let mut piece = vec![0; PIECE];
+    let mut kept = 0;
+    while hashes.len() <= MAX_TOKENS_PER_FILE {
+        let read = match file.read(&mut piece[kept..]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let filled = kept + read;
+        // The last word can go on in the next piece. A byte like this is never inside a
+        // letter, whatever the language. A piece without one is no text, such as a picture.
+        let is_between_words = |byte: &u8| byte.is_ascii() && !byte.is_ascii_alphanumeric();
+        let end = match piece[..filled].iter().rposition(is_between_words) {
+            Some(at) if read > 0 => at + 1,
+            _ => filled,
+        };
+        hash_words(&String::from_utf8_lossy(&piece[..end]), hashes);
+        if read == 0 {
+            break;
+        }
+        piece.copy_within(end..filled, 0);
+        kept = filled - end;
     }
-    (hashes, overflow)
+    Ok(())
+}
+
+/// The words of an entry. It is an error when a file cannot be read now.
+fn hash_entry(text: &IndexText) -> std::io::Result<HashSet<u32>> {
+    let mut hashes = HashSet::new();
+    hash_words(&text.about, &mut hashes);
+    for path in &text.files {
+        hash_words_of(std::fs::File::open(path)?, &mut hashes)?;
+    }
+    Ok(hashes)
 }
 
 impl TokenHashIndex {
@@ -358,14 +395,13 @@ impl<'a> Cursor<'a> {
 }
 
 /// Load, incrementally update, and persist the index at `index_path` so it
-/// exactly covers `specs` (in order). `read_text` returns the searchable text
-/// for one spec slot (content plus any metadata like the path); it must be
-/// callable from multiple threads. Returning `None` marks the entry overflow
-/// (always-candidate) so unreadable files are never silently dropped.
+/// exactly covers `specs` (in order). `text_of` says where the text of a slot is.
+/// With one thread the work stays on the calling thread, and keeps its priority.
 pub fn build_or_update(
     index_path: &Path,
     specs: &[IndexFileSpec],
-    read_text: &(dyn Fn(usize) -> Option<String> + Sync),
+    threads: usize,
+    text_of: &(dyn Fn(usize) -> IndexText + Sync),
 ) -> Result<Arc<TokenHashIndex>> {
     let cache = INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -396,7 +432,7 @@ pub fn build_or_update(
         }
     }
 
-    let rebuilt = tokenize_slots_parallel(specs, &stale_slots, read_text);
+    let rebuilt = tokenize_slots(specs, &stale_slots, threads, text_of);
     let mut entries = Vec::with_capacity(specs.len());
     let mut rebuilt_iter = rebuilt.into_iter();
     for reusable in reused {
@@ -429,42 +465,40 @@ pub fn build_or_update(
     Ok(index)
 }
 
-fn tokenize_slots_parallel(
+fn tokenize_slots(
     specs: &[IndexFileSpec],
     stale_slots: &[usize],
-    read_text: &(dyn Fn(usize) -> Option<String> + Sync),
+    threads: usize,
+    text_of: &(dyn Fn(usize) -> IndexText + Sync),
 ) -> Vec<IndexEntry> {
-    if stale_slots.is_empty() {
-        return Vec::new();
+    let entry_of = |&slot: &usize| {
+        let spec = &specs[slot];
+        let (tokens, overflow) = match hash_entry(&text_of(slot)) {
+            Ok(hashes) if hashes.len() <= MAX_TOKENS_PER_FILE => {
+                let hashes: Vec<u32> = hashes.into_iter().collect();
+                (TokenBloom::from_hashes(&hashes), false)
+            }
+            // Too many words, or not readable now: each search looks at it itself.
+            _ => (TokenBloom::default(), true),
+        };
+        IndexEntry {
+            key: spec.key.clone(),
+            mtime_ms: spec.mtime_ms,
+            size: spec.size,
+            overflow,
+            tokens,
+        }
+    };
+    if threads <= 1 || stale_slots.len() <= 1 {
+        return stale_slots.iter().map(entry_of).collect();
     }
-    let thread_count = INDEX_THREADS.min(stale_slots.len());
-    let chunk_size = stale_slots.len().div_ceil(thread_count);
+    let chunk_size = stale_slots.len().div_ceil(threads);
 
     let chunks: Vec<Vec<IndexEntry>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in stale_slots.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|&slot| {
-                        let spec = &specs[slot];
-                        let (tokens, overflow) = match read_text(slot) {
-                            Some(text) => hash_tokens_for_text(&text),
-                            // Unreadable now: keep it as always-candidate so
-                            // downstream verification decides.
-                            None => (Vec::new(), true),
-                        };
-                        IndexEntry {
-                            key: spec.key.clone(),
-                            mtime_ms: spec.mtime_ms,
-                            size: spec.size,
-                            overflow,
-                            tokens: TokenBloom::from_hashes(&tokens),
-                        }
-                    })
-                    .collect()
-            }));
-        }
+        let handles: Vec<_> = stale_slots
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(entry_of).collect()))
+            .collect();
         handles
             .into_iter()
             .map(|handle| handle.join().unwrap_or_default())
@@ -503,6 +537,88 @@ mod tests {
         }
     }
 
+    fn words(text: &str) -> IndexText {
+        IndexText {
+            about: text.to_string(),
+            files: Vec::new(),
+        }
+    }
+
+    /// The hashes of a text that arrives in reads of `step` bytes.
+    fn hashes_in_steps(text: &[u8], step: usize) -> HashSet<u32> {
+        struct Steps<'a>(&'a [u8], usize);
+        impl Read for Steps<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let length = self.1.min(buffer.len()).min(self.0.len());
+                buffer[..length].copy_from_slice(&self.0[..length]);
+                self.0 = &self.0[length..];
+                Ok(length)
+            }
+        }
+        let mut hashes = HashSet::new();
+        hash_words_of(Steps(text, step), &mut hashes).expect("read the text");
+        hashes
+    }
+
+    #[test]
+    fn a_file_read_in_pieces_has_the_same_words() {
+        let picture = "iVBORw0KGgo".repeat(60_000);
+        let text = format!(
+            r#"{{"text":"Fix the ORDERS total, ភាសាខ្មែរ and Größe","image":"{picture}","end":"last7"}}"#
+        );
+        let mut whole = HashSet::new();
+        hash_words(&text, &mut whole);
+        for step in [1_000, 65_536, PIECE - 1, PIECE, PIECE + 1, text.len()] {
+            let hashes = hashes_in_steps(text.as_bytes(), step);
+            for word in ["orders", "größe", "last7", "image"] {
+                assert!(hashes.contains(&hash_token(word)), "{word} at {step}");
+            }
+            assert!(whole.is_subset(&hashes), "at {step}");
+        }
+        assert!(hashes_in_steps(b"", 10).is_empty());
+    }
+
+    #[test]
+    fn stops_to_read_when_an_entry_has_too_many_words() {
+        struct Endless(u32);
+        impl Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                let word = format!("w{} ", self.0);
+                buffer[..word.len()].copy_from_slice(word.as_bytes());
+                Ok(word.len())
+            }
+        }
+        let mut hashes = HashSet::new();
+        hash_words_of(Endless(0), &mut hashes).expect("read");
+        assert_eq!(hashes.len(), MAX_TOKENS_PER_FILE + 1);
+    }
+
+    #[test]
+    fn finds_an_entry_by_each_of_its_files() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let [snapshot, journal] = ["snapshot", "journal"].map(|name| temp.path().join(name));
+        std::fs::write(&snapshot, "first part").expect("write");
+        std::fs::write(&journal, "second half").expect("write");
+        let specs = [spec("chat", 1, 1), spec("gone", 1, 1)];
+        for threads in [1, 4] {
+            let index_path = temp.path().join(format!("index-{threads}.bin"));
+            let index = build_or_update(&index_path, &specs, threads, &|slot| IndexText {
+                about: "Shop".to_string(),
+                files: match slot {
+                    0 => vec![snapshot.clone(), journal.clone()],
+                    _ => vec![temp.path().join("no such file")],
+                },
+            })
+            .expect("build index");
+            for word in ["shop", "first", "half"] {
+                assert_eq!(index.candidate_slots(&[word.to_string()], 1), vec![0, 1]);
+            }
+            // What cannot be read stays a candidate.
+            assert_eq!(index.candidate_slots(&["other".to_string()], 1), vec![1]);
+        }
+    }
+
     #[test]
     fn candidates_respect_min_term_matches_and_wildcards() {
         let texts = ["alpha beta gamma", "alpha delta", "unrelated words"];
@@ -513,7 +629,7 @@ mod tests {
             .collect();
         let temp = tempfile::TempDir::new().expect("temp dir");
         let index_path = temp.path().join("index.bin");
-        let index = build_or_update(&index_path, &specs, &|slot| Some(texts[slot].to_string()))
+        let index = build_or_update(&index_path, &specs, 2, &|slot| words(texts[slot]))
             .expect("build index");
 
         let terms = vec!["alpha".to_string(), "beta".to_string()];
@@ -535,10 +651,10 @@ mod tests {
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let read = |slot: usize| {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(texts.lock().unwrap()[slot].to_string())
+            words(texts.lock().unwrap()[slot])
         };
 
-        let index = build_or_update(&index_path, &specs, &read).expect("build");
+        let index = build_or_update(&index_path, &specs, 2, &read).expect("build");
         assert_eq!(index.len(), 2);
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(index.candidate_slots(&["needle".to_string()], 1), vec![0]);
@@ -546,7 +662,7 @@ mod tests {
         // Change only file b; a must not be re-read.
         texts.lock().unwrap()[1] = "needle three";
         let specs = vec![spec("a", 1, 10), spec("b", 2, 12)];
-        let index = build_or_update(&index_path, &specs, &read).expect("update");
+        let index = build_or_update(&index_path, &specs, 2, &read).expect("update");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             index.candidate_slots(&["needle".to_string()], 1),
@@ -560,15 +676,6 @@ mod tests {
             loaded.candidate_slots(&["needle".to_string()], 1),
             vec![0, 1]
         );
-    }
-
-    #[test]
-    fn unreadable_files_stay_candidates() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let index_path = temp.path().join("index.bin");
-        let specs = vec![spec("gone", 5, 5)];
-        let index = build_or_update(&index_path, &specs, &|_| None).expect("build");
-        assert_eq!(index.candidate_slots(&["anything".to_string()], 1), vec![0]);
     }
 
     /// Bloom filters must never produce false negatives: every inserted token
@@ -636,8 +743,8 @@ mod tests {
             .map(|(i, text)| spec(&format!("f{i}"), 1, text.len() as u64))
             .collect();
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let index = build_or_update(&temp.path().join("index.bin"), &specs, &|slot| {
-            Some(texts[slot].to_string())
+        let index = build_or_update(&temp.path().join("index.bin"), &specs, 2, &|slot| {
+            words(texts[slot])
         })
         .expect("build");
         let bytes = index.approx_resident_bytes();

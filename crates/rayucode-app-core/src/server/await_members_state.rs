@@ -436,7 +436,8 @@ fn scan_pending_await_members_including_expired() -> Vec<PersistedAwaitMembersSt
     let mut pending = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        // Backups and leftovers are no states. Each scan would warn about them again.
+        if path.extension().is_none_or(|ending| ending != "json") || !path.is_file() {
             continue;
         }
 
