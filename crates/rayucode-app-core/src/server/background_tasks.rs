@@ -756,9 +756,11 @@ fn cap_chars(s: &str, cap: usize) -> String {
     out
 }
 
+/// `turn` is the turn that runs in the session of `activity`, if one does.
 pub(super) async fn dispatch_ui_activity(
     activity: &crate::bus::UiActivity,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    turn: Option<crate::protocol::TurnIdentity>,
 ) {
     let Some(session_id) = activity.session_id.as_deref() else {
         return;
@@ -771,14 +773,18 @@ pub(super) async fn dispatch_ui_activity(
             && let Some(notice) = activity.status_notice.as_deref()
             && !notice.trim().is_empty()
         {
-            fanout_session_event(
-                swarm_members,
-                session_id,
-                ServerEvent::ConnectionPhase {
-                    phase: notice.to_string(),
+            let phase = ServerEvent::ConnectionPhase {
+                phase: notice.to_string(),
+            };
+            // The bridge of Desktop and VS Code drops a phase that names no turn.
+            let phase = match turn {
+                Some(identity) => ServerEvent::TurnEvent {
+                    identity,
+                    event: Box::new(phase),
                 },
-            )
-            .await;
+                None => phase,
+            };
+            fanout_session_event(swarm_members, session_id, phase).await;
         }
         return;
     }
@@ -852,17 +858,22 @@ mod tests {
             )
         };
 
-        dispatch_ui_activity(&status_only(Some(notice)), &members).await;
-        let ServerEvent::ConnectionPhase { phase } = events
+        let turn = crate::protocol::TurnIdentity {
+            runtime_generation: "generation".into(),
+            turn_id: 7,
+        };
+        dispatch_ui_activity(&status_only(Some(notice)), &members, Some(turn.clone())).await;
+        let ServerEvent::TurnEvent { identity, event } = events
             .try_recv()
             .expect("the notice must reach the attached client")
         else {
-            panic!("expected a connection phase");
+            panic!("the bridge drops a phase that names no turn");
         };
-        assert_eq!(phase, notice);
+        assert_eq!(identity, turn);
+        assert!(matches!(*event, ServerEvent::ConnectionPhase { phase } if phase == notice));
 
-        dispatch_ui_activity(&status_only(None), &members).await;
-        dispatch_ui_activity(&status_only(Some(" ")), &members).await;
+        dispatch_ui_activity(&status_only(None), &members, None).await;
+        dispatch_ui_activity(&status_only(Some(" ")), &members, None).await;
         assert!(events.try_recv().is_err(), "nothing to say sends nothing");
     }
 

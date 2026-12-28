@@ -2386,7 +2386,12 @@ impl Server {
                     fanout_session_event(&swarm_members, &session_id, event).await;
                 }
                 BusEvent::UiActivity(activity) => {
-                    dispatch_ui_activity(&activity, &swarm_members).await;
+                    let turn = activity
+                        .session_id
+                        .as_deref()
+                        .and_then(|session| sessions.turn_observer(session))
+                        .and_then(|observer| observer.snapshot().1);
+                    dispatch_ui_activity(&activity, &swarm_members, turn).await;
                 }
                 BusEvent::ToolUpdated(event) => {
                     self::subagent_registry::observe_tool_event(&event);
