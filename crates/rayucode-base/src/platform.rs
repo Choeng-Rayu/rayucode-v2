@@ -494,6 +494,56 @@ pub fn spawn_detached_without_console_window(
     }
 }
 
+/// Lets a command of an agent, and all that it starts, step back behind the windows the
+/// user works in. Several agents can build and test at once on all cores. While nobody
+/// else needs the processor, the command is as fast as before.
+pub fn step_back(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        const NICE: libc::c_int = 10;
+        // SAFETY: one system call, allowed between fork and exec. If it fails, only the
+        // priority stays as it was.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, NICE);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// Everything else on the computer goes before this thread, until the thread ends. It is
+/// for work that nobody waits for, so it needs a thread of its own.
+pub fn let_others_go_first() {
+    // SAFETY: these calls only change the calling thread, and need no memory of ours.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const IOPRIO_IDLE: libc::c_int = 3 << 13;
+        // For Linux, "this process" is this thread.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
 /// Reap a detached child without blocking the caller.
 pub fn reap_detached(child: std::process::Child) {
     #[cfg(unix)]

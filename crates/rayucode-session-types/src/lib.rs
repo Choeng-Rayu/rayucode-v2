@@ -525,6 +525,49 @@ pub fn session_search_raw_matches_query(raw: &[u8], query: &SessionSearchQueryPr
     normalized_session_search_text_matches(&raw_text.to_lowercase(), query)
 }
 
+/// Like [`session_search_raw_matches_query`], for a file of any size: it is read in
+/// pieces, and only until the answer is clear.
+pub fn session_search_reader_matches_query(
+    mut reader: impl std::io::Read,
+    query: &SessionSearchQueryProfile,
+) -> std::io::Result<bool> {
+    const PIECE: usize = 256 * 1024;
+    if !query.is_actionable() {
+        return Ok(false);
+    }
+    let is_ascii = query.normalized.is_ascii();
+    // A word can go on in the next piece. In lower case it can have other bytes.
+    let overlap = 2 * query.normalized.len();
+    let mut found = vec![false; query.terms.len()];
+    let mut piece = vec![0; overlap + PIECE];
+    let mut kept = 0;
+    loop {
+        let read = match reader.read(&mut piece[kept..]) {
+            Ok(0) => return Ok(false),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let filled = kept + read;
+        let lower = (!is_ascii).then(|| String::from_utf8_lossy(&piece[..filled]).to_lowercase());
+        let has = |needle: &str| match &lower {
+            Some(text) => text.contains(needle),
+            None => contains_case_insensitive_bytes(&piece[..filled], needle.as_bytes()),
+        };
+        if has(&query.normalized) {
+            return Ok(true);
+        }
+        for (found, term) in found.iter_mut().zip(&query.terms) {
+            *found = *found || has(term);
+        }
+        if found.iter().filter(|found| **found).count() >= query.min_term_matches {
+            return Ok(true);
+        }
+        kept = overlap.min(filled);
+        piece.copy_within(filled - kept..filled, 0);
+    }
+}
+
 pub fn session_search_path_matches_query(
     path_text: &str,
     query: &SessionSearchQueryProfile,
@@ -553,24 +596,35 @@ pub fn normalized_session_search_text_matches(
 pub fn tokenize_session_search_query(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
+    for_each_session_search_word(query, |word| {
+        if seen.insert(word.to_string()) {
+            terms.push(word.to_string());
+        }
+    });
+    terms
+}
 
-    for token in query.split(|c: char| !c.is_alphanumeric()) {
+/// Calls `take` with each word of a text that counts for the search, in lower case.
+/// It keeps nothing itself, so the text can be a piece of a file of any size.
+pub fn for_each_session_search_word(text: &str, mut take: impl FnMut(&str)) {
+    let mut word = String::new();
+    for token in text.split(|c: char| !c.is_alphanumeric()) {
         if token.is_empty() {
             continue;
         }
-
-        let token = token.to_lowercase();
-        if is_session_search_stop_word(&token) {
-            continue;
+        word.clear();
+        if token.is_ascii() {
+            word.push_str(token);
+            word.make_ascii_lowercase();
+        } else {
+            word.push_str(&token.to_lowercase());
         }
-
-        let keep = token.chars().count() >= 2 || token.chars().all(|c| c.is_ascii_digit());
-        if keep && seen.insert(token.clone()) {
-            terms.push(token);
+        let has_two_letters = word.chars().nth(1).is_some();
+        let is_number = word.bytes().all(|byte| byte.is_ascii_digit());
+        if (has_two_letters || is_number) && !is_session_search_stop_word(&word) {
+            take(&word);
         }
     }
-
-    terms
 }
 
 pub fn is_session_search_stop_word(token: &str) -> bool {
@@ -1055,132 +1109,7 @@ fn ceil_char_boundary(s: &str, i: usize) -> usize {
 }
 
 #[cfg(test)]
-mod session_search_tests {
-    use super::*;
-
-    #[test]
-    fn query_profile_filters_stop_words_and_requires_actionable_terms() {
-        let empty = SessionSearchQueryProfile::new("the and of");
-        assert!(!empty.is_actionable());
-
-        let query = SessionSearchQueryProfile::new("AirPods reconnect bluetooth bluetooth");
-        assert_eq!(query.terms, vec!["airpods", "reconnect", "bluetooth"]);
-        assert_eq!(query.min_term_matches, 2);
-        assert!(query.is_actionable());
-    }
-
-    #[test]
-    fn score_text_match_handles_token_overlap_without_exact_phrase() {
-        let query = SessionSearchQueryProfile::new("airpods reconnect bluetooth");
-        let score = score_session_search_text_match(
-            "Try reconnecting your AirPods after the Bluetooth audio drops.",
-            &query,
-        )
-        .expect("token overlap should match");
-
-        assert!(!score.exact_match);
-        assert!(score.matched_terms.contains(&"airpods".to_string()));
-        assert!(score.snippet.to_lowercase().contains("airpods"));
-    }
-
-    #[test]
-    fn raw_and_path_matching_are_case_insensitive() {
-        let query = SessionSearchQueryProfile::new("Project Needle");
-        assert!(session_search_raw_matches_query(
-            b"logs mention project needle here",
-            &query
-        ));
-        assert!(session_search_path_matches_query(
-            "/TMP/PROJECT/NEEDLE.json",
-            &query
-        ));
-    }
-
-    #[test]
-    fn contains_case_insensitive_bytes_matches_naive_reference() {
-        fn naive(haystack: &[u8], needle_lower: &[u8]) -> bool {
-            if needle_lower.is_empty() {
-                return true;
-            }
-            haystack
-                .windows(needle_lower.len())
-                .any(|window| window.eq_ignore_ascii_case(needle_lower))
-        }
-
-        let haystacks: &[&[u8]] = &[
-            b"",
-            b"a",
-            b"A",
-            b"needle",
-            b"NEEDLE",
-            b"NeEdLe",
-            b"xxneedle",
-            b"needlexx",
-            b"xxNEEDLExx",
-            b"nee",
-            b"neenee needle",
-            b"nnnnnnnnnn",
-            b"9needle9",
-            b"\xff\xfeNEEDLE\xff",
-            b"the ne edle is split",
-            b"ends with nee",
-            b"NEEDLNEEDLE",
-        ];
-        let needles: &[&[u8]] = &[b"", b"n", b"needle", b"9", b"\xff", b"ee", b"edle"];
-
-        for haystack in haystacks {
-            for needle in needles {
-                assert_eq!(
-                    contains_case_insensitive_bytes(haystack, needle),
-                    naive(haystack, needle),
-                    "mismatch for haystack={haystack:?} needle={needle:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn working_dir_match_is_case_insensitive_and_prefix_based() {
-        assert!(session_search_working_dir_matches(
-            "/tmp/Project/Subdir",
-            "/TMP/project"
-        ));
-        assert!(session_search_working_dir_matches(
-            "/workspace/rayucode",
-            "rayucode"
-        ));
-        assert!(!session_search_working_dir_matches(
-            "/workspace/rayucode",
-            "/workspace/other"
-        ));
-    }
-
-    #[test]
-    fn snippet_respects_utf8_boundaries() {
-        let query = SessionSearchQueryProfile::new("needle");
-        let text = "αβγ before needle after δεζ";
-        let snippet = extract_session_search_snippet(text, text.find("needle"), &query, 12);
-        assert!(snippet.contains("needle"));
-    }
-
-    #[test]
-    fn formatting_helpers_are_stable() {
-        assert_eq!(session_search_truncate_title_text("  abcdef  ", 4), "abc…");
-        assert!(session_search_field_filter_matches(
-            Some("Claude Sonnet"),
-            Some("sonnet")
-        ));
-        assert!(!session_search_field_filter_matches(None, Some("sonnet")));
-        assert_eq!(
-            session_search_format_matched_terms(&["alpha".to_string(), "beta".to_string()]),
-            "matched terms `alpha`, `beta`"
-        );
-
-        let fenced = session_search_markdown_code_block("contains ``` fence");
-        assert!(fenced.starts_with("````text\n"));
-        assert!(fenced.ends_with("\n````"));
-    }
-}
+mod session_search_tests;
 
 pub use rayucode_message_types::{TurnNotice, TurnNoticeSeverity};
 

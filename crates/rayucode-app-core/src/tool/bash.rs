@@ -817,6 +817,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
     };
     configure_tool_scratch(&mut cmd);
     configure_non_interactive(&mut cmd);
+    crate::platform::step_back(cmd.as_std_mut());
     cmd
 }
 
@@ -854,6 +855,7 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("RAYU_SCRATCH_DIR", dir);
     }
+    crate::platform::step_back(&mut cmd);
     cmd
 }
 
@@ -1750,6 +1752,9 @@ impl BashTool {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "bash_priority_tests.rs"]
+mod priority_tests;
 #[cfg(all(test, not(windows)))]
 #[path = "bash_tests.rs"]
 mod tests;
