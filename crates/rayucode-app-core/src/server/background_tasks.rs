@@ -760,12 +760,28 @@ pub(super) async fn dispatch_ui_activity(
     activity: &crate::bus::UiActivity,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
 ) {
-    if activity.message.trim().is_empty() {
-        return;
-    }
     let Some(session_id) = activity.session_id.as_deref() else {
         return;
     };
+    if activity.message.trim().is_empty() {
+        // A status without a message, such as "Connection temporarily unavailable -
+        // retrying in 4s...". Without it the turn shows only "Thinking..." until the
+        // provider gives up after minutes. Desktop and VS Code print the phase as it is.
+        if activity.kind == crate::bus::UiActivityKind::Background
+            && let Some(notice) = activity.status_notice.as_deref()
+            && !notice.trim().is_empty()
+        {
+            fanout_session_event(
+                swarm_members,
+                session_id,
+                ServerEvent::ConnectionPhase {
+                    phase: notice.to_string(),
+                },
+            )
+            .await;
+        }
+        return;
+    }
 
     if fanout_session_event(
         swarm_members,
@@ -795,6 +811,60 @@ pub(super) async fn dispatch_ui_activity(
 mod tests {
     use super::*;
     use crate::bus::{BatchProgress, ToolEvent, ToolStatus};
+
+    /// Without this the user sees only "Thinking..." for the two minutes in which the
+    /// gateway cannot be reached.
+    #[tokio::test]
+    async fn connection_retry_notice_reaches_the_attached_client() {
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let member = SwarmMember {
+            session_id: "waiting-session".into(),
+            event_tx,
+            event_txs: HashMap::new(),
+            working_dir: None,
+            swarm_id: None,
+            swarm_enabled: true,
+            status: "idle".into(),
+            detail: None,
+            task_label: None,
+            friendly_name: None,
+            report_back_to_session_id: None,
+            latest_completion_report: None,
+            role: "agent".into(),
+            joined_at: std::time::Instant::now(),
+            last_status_change: std::time::Instant::now(),
+            is_headless: false,
+            output_tail: None,
+            todo_progress: None,
+            todo_items: Vec::new(),
+            runtime: Default::default(),
+        };
+        let members = Arc::new(RwLock::new(HashMap::from([(
+            "waiting-session".into(),
+            member,
+        )])));
+        let notice = "Connection temporarily unavailable — retrying in 4s...";
+        let status_only = |notice: Option<&str>| {
+            crate::bus::UiActivity::background(
+                Some("waiting-session".into()),
+                "",
+                notice.map(str::to_string),
+            )
+        };
+
+        dispatch_ui_activity(&status_only(Some(notice)), &members).await;
+        let ServerEvent::ConnectionPhase { phase } = events
+            .try_recv()
+            .expect("the notice must reach the attached client")
+        else {
+            panic!("expected a connection phase");
+        };
+        assert_eq!(phase, notice);
+
+        dispatch_ui_activity(&status_only(None), &members).await;
+        dispatch_ui_activity(&status_only(Some(" ")), &members).await;
+        assert!(events.try_recv().is_err(), "nothing to say sends nothing");
+    }
 
     #[tokio::test]
     async fn silent_background_completion_fanouts_lifecycle_only() {
